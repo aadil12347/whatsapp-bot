@@ -69,6 +69,22 @@ let conn = null;
 let startupMessageSent = false;
 let _connectTime = 0; // Timestamp when connection opened — used for startup grace period
 let _connectTimeSeconds = 0; // Epoch timestamp (in seconds) when connection opened
+let _autoRestartTimerSet = false; // Prevent scheduling duplicate auto-restart timers on reconnect
+let _reconnectTimer = null; // Prevent overlapping reconnect timers
+let _isConnecting = false; // Guard against concurrent connectToWA() calls
+
+function scheduleReconnect(delayMs) {
+    if (_reconnectTimer) {
+        clearTimeout(_reconnectTimer);
+    }
+    _reconnectTimer = setTimeout(() => {
+        _reconnectTimer = null;
+        connectToWA().catch(err => {
+            console.error('❌ Reconnect error:', err?.message || err);
+            scheduleReconnect(10000);
+        });
+    }, delayMs);
+}
 
 // ── Auto-restart timer ──
 const AUTO_RESTART_MINUTES = parseInt(process.env.MAX_RUN_TIME_MINUTES || '0', 10);
@@ -77,6 +93,12 @@ const AUTO_RESTART_MINUTES = parseInt(process.env.MAX_RUN_TIME_MINUTES || '0', 1
 //  MAIN CONNECTION FUNCTION — 100% ANJU-XPRO-V5 CONNECTION ENGINE
 // ══════════════════════════════════════════════════════════════════════
 async function connectToWA() {
+    if (_isConnecting) {
+        console.log('ℹ️ Connection attempt already in progress — skipping duplicate connectToWA().');
+        return;
+    }
+    _isConnecting = true;
+    try {
     if (!fs.existsSync(SESSION_DIR)) fs.mkdirSync(SESSION_DIR, { recursive: true });
 
     // ── Step 1: Check/Fetch session keys from Supabase if missing or corrupted ──
@@ -131,7 +153,7 @@ async function connectToWA() {
     const { version } = await fetchLatestBaileysVersion();
 
     // ── Step 3: Create Baileys WebSocket (100% ANJU-XPRO-V5 parameters) ──
-    conn = makeWASocket({
+    const sock = makeWASocket({
         version,
         logger,
         printQRInTerminal: false,
@@ -159,36 +181,43 @@ async function connectToWA() {
             return undefined;
         }
     });
+    conn = sock;
 
     // ══════════════════════════════════════════════════════════════════
     //  CREDENTIAL PERSISTENCE — Save locally on update
     // ══════════════════════════════════════════════════════════════════
-    conn.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', saveCreds);
 
     // ══════════════════════════════════════════════════════════════════
     //  CONNECTION LIFECYCLE — 100% ANJU-XPRO-V5 STATUS CODE HANDLING
     // ══════════════════════════════════════════════════════════════════
-    conn.ev.on('connection.update', async (update) => {
+    sock.ev.on('connection.update', async (update) => {
+        // Ignore stale events from a previously replaced socket
+        if (sock !== conn) return;
         const { connection, lastDisconnect } = update;
 
         // ── CONNECTION OPEN: Handover to DanieWatch ──
         if (connection === 'open') {
+            if (_reconnectTimer) {
+                clearTimeout(_reconnectTimer);
+                _reconnectTimer = null;
+            }
             _connectTime = Date.now();
             _connectTimeSeconds = Math.floor(_connectTime / 1000);
-            conn._startupTime = _connectTime;
-            conn._connectTimeSeconds = _connectTimeSeconds;
+            sock._startupTime = _connectTime;
+            sock._connectTimeSeconds = _connectTimeSeconds;
             console.log('🔥 DanieWatch Bot connected via ANJU-XPRO-V5 engine ✅');
 
             // Log bot identity for debugging owner/LID matching
-            if (conn.user) {
-                console.log(`[DanieWatch] 🆔 Bot identity: id=${conn.user.id || 'N/A'}, lid=${conn.user.lid || 'N/A'}, name=${conn.user.name || 'N/A'}`);
+            if (sock.user) {
+                console.log(`[DanieWatch] 🆔 Bot identity: id=${sock.user.id || 'N/A'}, lid=${sock.user.lid || 'N/A'}, name=${sock.user.name || 'N/A'}`);
             }
 
             // ── HANDOVER: Initialize DanieWatch command listener IMMEDIATELY ──
             try {
                 const danie = require('./src/commands/danie_download');
                 if (danie.initUpsertListener) {
-                    danie.initUpsertListener(conn);
+                    danie.initUpsertListener(sock);
                     console.log('[DanieWatch] ✅ Listener initialized — commands active IMMEDIATELY!');
                 }
             } catch (err) {
@@ -201,8 +230,9 @@ async function connectToWA() {
                 console.log('☁️ Session synced to Supabase after connection open.');
             } catch (_) {}
 
-            // Schedule auto-restart if configured
-            if (AUTO_RESTART_MINUTES > 0) {
+            // Schedule auto-restart once per process (not duplicated on reconnects)
+            if (AUTO_RESTART_MINUTES > 0 && !_autoRestartTimerSet) {
+                _autoRestartTimerSet = true;
                 console.log(`⏱️ Auto-restart timer: Bot will soft-restart in ${AUTO_RESTART_MINUTES} minutes.`);
                 setTimeout(async () => {
                     console.log(`⏰ ${AUTO_RESTART_MINUTES} minutes elapsed. Performing soft restart...`);
@@ -228,6 +258,14 @@ async function connectToWA() {
             const reason = lastDisconnect?.error?.message || 'Unknown';
             console.log(`⚠️ Connection closed. Status: ${statusCode}, Reason: ${reason}`);
 
+            // Immediately notify DanieWatch so in-flight uploads wait for the new socket
+            try {
+                const danie = require('./src/commands/danie_download');
+                if (danie.notifyConnectionClosed) {
+                    danie.notifyConnectionClosed(sock);
+                }
+            } catch (_) {}
+
             // 401 = logged out, don't reconnect — session is invalidated
             if (statusCode === 401 || statusCode === DisconnectReason.loggedOut) {
                 console.log('❌ Session logged out. Delete session/ folder and re-pair.');
@@ -238,7 +276,7 @@ async function connectToWA() {
             // 440 = conflict (another instance connected with same keys)
             if (statusCode === 440) {
                 console.log('⚠️ Session conflict (Status 440): Another bot instance is active with these credentials. Backing off 30s before reconnecting...');
-                setTimeout(connectToWA, 30000);
+                scheduleReconnect(30000);
                 return;
             }
 
@@ -250,7 +288,7 @@ async function connectToWA() {
             // Reconnect after delay (428 = rate limited = longer delay)
             const delay = statusCode === 428 ? 10000 : 5000;
             console.log(`🔄 Reconnecting in ${delay / 1000}s...`);
-            setTimeout(connectToWA, delay);
+            scheduleReconnect(delay);
         }
     });
 
@@ -258,7 +296,8 @@ async function connectToWA() {
     //  MESSAGE HANDLING — Auto-read status + react + cache protos
     // ══════════════════════════════════════════════════════════════════
     // Message upsert: only cache message protos for direct messages (retry decryption support)
-    conn.ev.on('messages.upsert', async (chatUpdate) => {
+    sock.ev.on('messages.upsert', async (chatUpdate) => {
+        if (sock !== conn) return;
         try {
             if (chatUpdate.type !== 'notify') return;
             const msg = chatUpdate.messages ? chatUpdate.messages[0] : null;
@@ -273,6 +312,9 @@ async function connectToWA() {
             }
         } catch (_) {}
     });
+    } finally {
+        _isConnecting = false;
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════
