@@ -31,13 +31,13 @@ function patchLibsignal() {
             const libsignalMain = require.resolve('libsignal');
             const libsignalDir = path.dirname(libsignalMain);
             candidates.push(path.join(libsignalDir, 'src', 'session_record.js'));
-        } catch (_) {}
+        } catch (_) { }
 
         let patched = 0;
         for (const filePath of candidates) {
             if (!fs.existsSync(filePath)) continue;
             let content = fs.readFileSync(filePath, 'utf-8');
-            if (!content.includes('console.info("Closing session:"') && 
+            if (!content.includes('console.info("Closing session:"') &&
                 !content.includes('console.warn("Session already closed"') &&
                 !content.includes('console.info("Removing old closed session:"')) {
                 continue; // Already patched
@@ -84,7 +84,7 @@ function cleanCorruptedSessionFiles(dir) {
         if (removedCount > 0) {
             console.log(`🧹 Cleaned ${removedCount} corrupted/0-byte session files from ${path.basename(dir)}/`);
         }
-    } catch (_) {}
+    } catch (_) { }
 }
 
 function syncDirectories(srcDir, destDir) {
@@ -102,23 +102,23 @@ function syncDirectories(srcDir, destDir) {
                         fs.copyFileSync(srcFile, destFile);
                     }
                 }
-            } catch (_) {}
+            } catch (_) { }
         }
-    } catch (_) {}
+    } catch (_) { }
 }
 
 function isEssentialSessionFile(file) {
     if (!file || typeof file !== 'string' || !file.endsWith('.json')) return false;
     return file === 'creds.json' ||
-           file === 'active_chats.json' ||
-           file === 'download_settings.json' ||
-           file.startsWith('session-') ||
-           file.startsWith('sender-key-') ||
-           file.startsWith('pre-key-') ||
-           file.startsWith('identity-key-') ||
-           file.startsWith('lid-mapping-') ||
-           file.startsWith('device-list-') ||
-           file.startsWith('app-state-sync-');
+        file === 'active_chats.json' ||
+        file === 'download_settings.json' ||
+        file.startsWith('session-') ||
+        file.startsWith('sender-key-') ||
+        file.startsWith('pre-key-') ||
+        file.startsWith('identity-key-') ||
+        file.startsWith('lid-mapping-') ||
+        file.startsWith('device-list-') ||
+        file.startsWith('app-state-sync-');
 }
 
 function pruneSessionDirectory(dir) {
@@ -140,7 +140,7 @@ function pruneSessionDirectory(dir) {
 
         if (preKeys.length > 15) {
             for (const item of preKeys.slice(15)) {
-                try { fs.unlinkSync(item.path); removedCount++; } catch (_) {}
+                try { fs.unlinkSync(item.path); removedCount++; } catch (_) { }
             }
         }
 
@@ -155,7 +155,7 @@ function pruneSessionDirectory(dir) {
 
         if (appStates.length > 10) {
             for (const item of appStates.slice(10)) {
-                try { fs.unlinkSync(item.path); removedCount++; } catch (_) {}
+                try { fs.unlinkSync(item.path); removedCount++; } catch (_) { }
             }
         }
 
@@ -178,7 +178,7 @@ function pruneSessionDirectory(dir) {
                     fs.unlinkSync(fullPath);
                     removedCount++;
                 }
-            } catch (_) {}
+            } catch (_) { }
         }
         if (removedCount > 0) {
             console.log(`🧹 Pruned ${removedCount} non-essential/excess session files from ${path.basename(dir)}/`);
@@ -209,24 +209,24 @@ function purgeStaleRatchetState(dir) {
     try {
         const files = fs.readdirSync(dir);
         let purgedCount = 0;
-        
+
         for (const file of files) {
             if (!file.endsWith('.json')) continue;
-            
+
             // ONLY delete actual Signal ratchet files that go stale between restarts
-            const isRatchetFile = file.startsWith('session-') || 
-                                  file.startsWith('sender-key-') || 
-                                  file.startsWith('identity-key-');
-            
+            const isRatchetFile = file.startsWith('session-') ||
+                file.startsWith('sender-key-') ||
+                file.startsWith('identity-key-');
+
             if (!isRatchetFile) continue;
-            
+
             const fullPath = path.join(dir, file);
             try {
                 fs.unlinkSync(fullPath);
                 purgedCount++;
-            } catch (_) {}
+            } catch (_) { }
         }
-        
+
         if (purgedCount > 0) {
             console.log(`🔥 Purged ${purgedCount} stale Signal ratchet file(s) from ${path.basename(dir)}/ — fresh E2EE sessions will be negotiated on demand.`);
         }
@@ -305,13 +305,13 @@ async function startBot() {
         } catch (e) {
             pullOutput = execSync('git pull origin main', { stdio: 'pipe', encoding: 'utf-8', timeout: 20000 });
         }
-        
+
         if (pullOutput.includes('Already up to date.') || pullOutput.includes('Already up-to-date.')) {
             console.log('✅ Your bot is already up-to-date with the repository.');
         } else {
             console.log('🎉 Successfully fetched fresh files from GitHub!');
             console.log(pullOutput);
-            
+
             if (pullOutput.includes('package.json') || pullOutput.includes('pnpm-lock.yaml')) {
                 console.log('⚠️ Dependencies might have changed. It is recommended to run "npm install" or "pnpm install" to ensure all packages are updated.');
             }
@@ -329,10 +329,11 @@ async function startBot() {
     }
 
     // queen_lite.js doesn't produce session dump spam, so no preload suppression needed.
-    // Start the bot process directly
+    // Start the bot process directly with 4 GB heap ceiling for large 1-2 GB media uploads
     const child = fork(botBrainPath, [], {
         stdio: 'inherit',
-        windowsHide: true
+        windowsHide: true,
+        execArgv: ['--max-old-space-size=4096']
     });
 
     // Periodic session sync to Supabase every 15 minutes
@@ -340,7 +341,7 @@ async function startBot() {
         try {
             console.log('☁️ Auto-syncing session state to Supabase...');
             await uploadSessionToSupabase(sessionDir);
-        } catch (_) {}
+        } catch (_) { }
     }, 15 * 60 * 1000);
 
     // Start periodic daily releases sync to Supabase (every 5 min, only when dirty)
@@ -350,7 +351,7 @@ async function startBot() {
     const lockHeartbeatInterval = setInterval(async () => {
         try {
             await heartbeatBotLock();
-        } catch (_) {}
+        } catch (_) { }
     }, 60 * 1000);
 
     let isShuttingDown = false;
@@ -363,7 +364,7 @@ async function startBot() {
 
         // 1. Tell child (queen_lite.js) to shut down gracefully (it will close WS and upload session)
         if (child && !child.killed) {
-            try { child.kill('SIGTERM'); } catch (_) {}
+            try { child.kill('SIGTERM'); } catch (_) { }
 
             // Wait up to 15s for child to finish WS closure and session sync cleanly
             const childExitPromise = new Promise(resolve => {
@@ -373,7 +374,7 @@ async function startBot() {
             await Promise.race([childExitPromise, timeoutPromise]);
 
             if (!child.killed) {
-                try { child.kill('SIGKILL'); } catch (_) {}
+                try { child.kill('SIGKILL'); } catch (_) { }
             }
         }
 
@@ -381,13 +382,13 @@ async function startBot() {
         try {
             console.log('☁️ Performing final session backup to Supabase...');
             await uploadSessionToSupabase(sessionDir);
-        } catch (_) {}
+        } catch (_) { }
 
         // 3. Flush daily releases
-        try { await shutdownReleasesSync(); } catch (_) {}
+        try { await shutdownReleasesSync(); } catch (_) { }
 
         // 4. Release bot lock
-        try { await releaseBotLock(); } catch (_) {}
+        try { await releaseBotLock(); } catch (_) { }
 
         console.log(`✅ DanieWatch runner shutdown sequence complete (code: ${exitCode}).`);
         process.exit(exitCode);
@@ -395,11 +396,13 @@ async function startBot() {
 
     const maxRunMinutes = parseInt(process.env.MAX_RUN_TIME_MINUTES || '0', 10);
     if (maxRunMinutes > 0) {
-        console.log(`⏱️ Auto-restart timer active: Bot will exit gracefully in ${maxRunMinutes} minutes to save session & end run.`);
+        // Give child (queen_lite.js) a 15-minute soft-handover window at maxRunMinutes to finish any in-flight large upload cleanly
+        const hardExitMinutes = maxRunMinutes + 15;
+        console.log(`⏱️ Auto-restart timer active: Soft handover at ${maxRunMinutes}m, hard safety exit at ${hardExitMinutes}m.`);
         setTimeout(async () => {
-            console.log(`⏰ ${maxRunMinutes} minutes elapsed. Initiating graceful shutdown & handover...`);
+            console.log(`⏰ ${hardExitMinutes} minutes elapsed (hard safety limit). Initiating graceful shutdown & handover...`);
             await performGracefulExit(0);
-        }, maxRunMinutes * 60 * 1000);
+        }, hardExitMinutes * 60 * 1000);
     }
 
     child.on('error', (err) => {
@@ -414,4 +417,4 @@ async function startBot() {
     });
 }
 
-startBot();
+startBot();

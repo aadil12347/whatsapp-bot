@@ -39,12 +39,13 @@ jobs:
       - name: ⚙️ Install Dependencies
         run: pnpm install --no-frozen-lockfile
 
-      - name: 🎬 Install yt-dlp & ffmpeg
+      - name: 🎬 Install yt-dlp, ffmpeg & aria2
         run: |
           pip install -U yt-dlp
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg aria2
           echo "yt-dlp version: $(yt-dlp --version)"
           echo "ffmpeg version: $(ffmpeg -version | head -1)"
+          echo "aria2c version: $(aria2c --version | head -1)"
 
       - name: 🛡️ Launch FlareSolverr Service
         run: |
@@ -65,6 +66,7 @@ jobs:
           GROK_API_KEY: '${{ secrets.GROK_API_KEY }}'
           FLARESOLVERR_URL: 'http://localhost:8191/v1'
           MAX_RUN_TIME_MINUTES: '240'
+          NODE_OPTIONS: '--max-old-space-size=4096'
         run: |
           echo "🚀 Restoring paired keys from Supabase & running bot for 240 mins (4 hours)..."
           node start.js

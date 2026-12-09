@@ -58,10 +58,15 @@ const logger = pino({ level: 'silent' });
 // ── Message retry cache (ANJU-XPRO-V5 style) ──
 const msgRetryCounterCache = new NodeCache({ stdTTL: 600, checkperiod: 120 });
 
-// ── Proto message cache for retry decryption ──
-// When Baileys fails to decrypt and retries, it calls getMessage() to get the original proto.
-// We cache message protos here so retries can succeed.
-const msgProtoCache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
+// ── Proto message cache for retry decryption & media re-upload receipts (4-hour TTL) ──
+// When group members' phones fail to decrypt or request a media retry on large files (200MB-2GB),
+// Baileys calls getMessage() to re-serve the original proto. Caching bot-sent group protos here
+// prevents "Waiting for this message" / stuck-loading media on recipients' phones.
+const msgProtoCache = new NodeCache({ stdTTL: 14400, checkperiod: 300, maxKeys: 600 });
+
+// ── Group metadata cache (5-min TTL, auto-invalidated on participant/group changes) ──
+// Prevents Baileys from re-querying full group participant lists before every single episode upload.
+const groupMetadataCache = new NodeCache({ stdTTL: 300, checkperiod: 60, maxKeys: 200 });
 
 
 // ── State ──
@@ -72,13 +77,16 @@ let _connectTimeSeconds = 0; // Epoch timestamp (in seconds) when connection ope
 let _autoRestartTimerSet = false; // Prevent scheduling duplicate auto-restart timers on reconnect
 let _reconnectTimer = null; // Prevent overlapping reconnect timers
 let _isConnecting = false; // Guard against concurrent connectToWA() calls
+let _isShuttingDown = false; // Prevent spurious reconnect during graceful shutdown
 
 function scheduleReconnect(delayMs) {
+    if (_isShuttingDown) return;
     if (_reconnectTimer) {
         clearTimeout(_reconnectTimer);
     }
     _reconnectTimer = setTimeout(() => {
         _reconnectTimer = null;
+        if (_isShuttingDown) return;
         connectToWA().catch(err => {
             console.error('❌ Reconnect error:', err?.message || err);
             scheduleReconnect(10000);
@@ -173,15 +181,45 @@ async function connectToWA() {
         fireInitQueries: false,
         shouldIgnoreJid: (jid) => jid?.endsWith('@newsletter') || jid?.endsWith('@broadcast'),
         retryRequestDelayMs: 5000, // Slower retries to reduce E2EE renegotiation storm
+        cachedGroupMetadata: async (jid) => groupMetadataCache.get(jid),
         getMessage: async (key) => {
             if (key?.id) {
                 const cached = msgProtoCache.get(key.id);
                 if (cached) return cached;
+                try {
+                    const danie = require('./src/commands/danie_download');
+                    if (danie.getCachedSentMessage) {
+                        const sentCached = danie.getCachedSentMessage(key.id);
+                        if (sentCached) return sentCached;
+                    }
+                } catch (_) {}
             }
             return undefined;
         }
     });
     conn = sock;
+
+    // Populate group metadata cache when fetched, and invalidate immediately on participant changes
+    if (typeof sock.groupMetadata === 'function') {
+        const origGroupMetadata = sock.groupMetadata.bind(sock);
+        sock.groupMetadata = async (jid) => {
+            const meta = await origGroupMetadata(jid);
+            if (meta && jid) {
+                try { groupMetadataCache.set(jid, meta); } catch (_) {}
+            }
+            return meta;
+        };
+    }
+    sock.ev.on('groups.update', (updates) => {
+        if (sock !== conn || !Array.isArray(updates)) return;
+        for (const u of updates) {
+            if (u?.id) groupMetadataCache.del(u.id);
+        }
+    });
+    sock.ev.on('group-participants.update', (ev) => {
+        if (sock !== conn) return;
+        if (ev?.id) groupMetadataCache.del(ev.id);
+    });
 
     // ══════════════════════════════════════════════════════════════════
     //  CREDENTIAL PERSISTENCE — Save locally on update
@@ -237,14 +275,14 @@ async function connectToWA() {
                 setTimeout(async () => {
                     console.log(`⏰ ${AUTO_RESTART_MINUTES} minutes elapsed. Performing soft restart...`);
                     try {
-                        // Check if DanieWatch has active tasks
+                        // Wait up to 14 minutes (polling every 30s) for any active download/upload to finish cleanly
                         const danie = require('./src/commands/danie_download');
-                        if (danie.isTaskRunning && danie.isTaskRunning()) {
-                            console.log('[DanieWatch] ⏳ Active download in progress. Deferring restart 5 min...');
-                            setTimeout(async () => {
-                                await gracefulShutdown();
-                            }, 5 * 60 * 1000);
-                            return;
+                        const maxWaitMs = 14 * 60 * 1000;
+                        const waitStart = Date.now();
+                        while (danie.isTaskRunning && danie.isTaskRunning() && (Date.now() - waitStart < maxWaitMs)) {
+                            const remainingSec = Math.round((maxWaitMs - (Date.now() - waitStart)) / 1000);
+                            console.log(`[DanieWatch] ⏳ Active download/upload in progress. Deferring soft-restart (up to ${remainingSec}s remaining)...`);
+                            await new Promise(r => setTimeout(r, 30000));
                         }
                     } catch (_) {}
                     await gracefulShutdown();
@@ -265,6 +303,11 @@ async function connectToWA() {
                     danie.notifyConnectionClosed(sock);
                 }
             } catch (_) {}
+
+            if (_isShuttingDown) {
+                console.log('[Shutdown] Skipping reconnect because graceful shutdown is in progress.');
+                return;
+            }
 
             // 401 = logged out, don't reconnect — session is invalidated
             if (statusCode === 401 || statusCode === DisconnectReason.loggedOut) {
@@ -295,20 +338,18 @@ async function connectToWA() {
     // ══════════════════════════════════════════════════════════════════
     //  MESSAGE HANDLING — Auto-read status + react + cache protos
     // ══════════════════════════════════════════════════════════════════
-    // Message upsert: only cache message protos for direct messages (retry decryption support)
+    // Message upsert: cache direct messages AND bot's own group messages for Signal/media retry support
     sock.ev.on('messages.upsert', async (chatUpdate) => {
         if (sock !== conn) return;
         try {
-            if (chatUpdate.type !== 'notify') return;
-            const msg = chatUpdate.messages ? chatUpdate.messages[0] : null;
-            if (!msg) return;
-
-            // Never cache group messages
-            if (msg.key?.remoteJid?.endsWith('@g.us')) return;
-
-            // Cache message proto for retry decryption support
-            if (msg.key?.id && msg.message) {
-                msgProtoCache.set(msg.key.id, msg.message);
+            if (chatUpdate.type !== 'notify' && chatUpdate.type !== 'append') return;
+            for (const msg of (chatUpdate.messages || [])) {
+                if (!msg) continue;
+                // Skip incoming group messages from other members, but KEEP bot's own (fromMe) group messages!
+                if (msg.key?.remoteJid?.endsWith('@g.us') && !msg.key?.fromMe) continue;
+                if (msg.key?.id && msg.message) {
+                    try { msgProtoCache.set(msg.key.id, msg.message); } catch (_) {}
+                }
             }
         } catch (_) {}
     });
@@ -321,6 +362,12 @@ async function connectToWA() {
 //  GRACEFUL SHUTDOWN — Clean WebSocket close to prevent 440 conflicts
 // ══════════════════════════════════════════════════════════════════════
 async function gracefulShutdown() {
+    if (_isShuttingDown) return;
+    _isShuttingDown = true;
+    if (_reconnectTimer) {
+        clearTimeout(_reconnectTimer);
+        _reconnectTimer = null;
+    }
     console.log('[Shutdown] 🔌 Disconnecting WhatsApp WebSocket...');
     try {
         if (conn) {
