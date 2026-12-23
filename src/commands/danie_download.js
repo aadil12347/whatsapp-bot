@@ -1705,7 +1705,8 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
     }
 
     // Quick Range 0-0 probe to learn exact expectedTotalBytes, Content-Disposition & Content-Type
-    // (works on Cloudflare R2 presigned URLs where HEAD returns 403!)
+    // Uses responseType: 'stream' + immediate destroy() so servers ignoring Range never buffer GBs in RAM!
+    // (Also works on Cloudflare R2 presigned URLs where HEAD returns 403!)
     let expectedTotalBytes = 0;
     const probeHeaders = {};
     try {
@@ -1714,7 +1715,7 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
         try {
             const pRes = await axios.get(url, {
                 headers: { ...headers, 'Range': 'bytes=0-0' },
-                responseType: 'arraybuffer',
+                responseType: 'stream',
                 httpsAgent: browserHttpsAgent,
                 signal: probeAc.signal,
                 timeout: 10000,
@@ -1732,6 +1733,8 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                     expectedTotalBytes = parseInt(pRes.headers['content-length'], 10) || 0;
                 }
             }
+            try { if (pRes.data && typeof pRes.data.destroy === 'function') pRes.data.destroy(); } catch (_) {}
+            try { probeAc.abort(); } catch (_) {}
             if (expectedTotalBytes > 0) {
                 console.log(`[DanieDownload] Probe verified expected size: ${(expectedTotalBytes / 1048576).toFixed(2)} MB`);
             }
@@ -2035,6 +2038,10 @@ function isLandingUrl(url) {
            lower.includes('hubcloud') ||
            lower.includes('hubdrive') ||
            lower.includes('hubcdn') ||
+           lower.includes('gpdl') ||
+           lower.includes('gamerxyt') ||
+           lower.includes('carnewz') ||
+           lower.includes('cryptoinsights') ||
            lower.includes('gadgetsweb') ||
            lower.includes('katdrive') ||
            lower.includes('kmhd') ||
@@ -3611,6 +3618,10 @@ function parseDownloadItem(item) {
         // (e.g. pre-signed R2/S3 URLs with X-Amz-Algorithm=, X-Amz-Signature=, etc.)
         // Do NOT split — preserve the full original URL intact.
     }
+    // If user pasted HTML-escaped URL (&amp;), decode it so AWS/R2 signatures stay valid
+    if (url.includes('&amp;')) {
+        url = url.replace(/&amp;/g, '&');
+    }
     return { customFilename, url };
 }
 
@@ -4021,6 +4032,18 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
             if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
                 url = applyPixeldrainWorkerProxy(url);
                 console.log('[DanieDownload] Normalized Pixeldrain URL:', url);
+            }
+
+            // 1b. Handle direct 10Gbps redirector URLs carrying a `link=` parameter (even if domain isn't in isLandingUrl)
+            if (!isDirectMediaUrl(url) && /[?&]link=https?/i.test(url)) {
+                try {
+                    const parsedRedirect = new URL(url);
+                    const linkParam = parsedRedirect.searchParams.get('link');
+                    if (linkParam && /^https?:\/\//i.test(linkParam)) {
+                        url = linkParam;
+                        console.log('[DanieDownload] Extracted direct URL from ?link= parameter:', url);
+                    }
+                } catch (_) {}
             }
 
             // 2. Resolve landing/redirector pages (hubcloud, vcloud, nexdrive, etc.) FIRST

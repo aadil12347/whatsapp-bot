@@ -94,6 +94,7 @@ function isPresignedCloudUrl(url) {
            /\.r2\.dev/i.test(url) ||
            /s3[\.\-].*amazonaws\.com/i.test(url) ||
            /storage\.googleapis\.com/i.test(url) ||
+           /googleusercontent\.com/i.test(url) ||
            /\.backblazeb2\.com/i.test(url);
 }
 
@@ -241,6 +242,7 @@ async function probeDownloadCandidate(url, timeoutMs = 8000) {
     const startMs = Date.now();
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
+    let stream = null;
     try {
         const parsed = new URL(url);
         const headers = {
@@ -251,22 +253,47 @@ async function probeDownloadCandidate(url, timeoutMs = 8000) {
         if (!isPresignedCloudUrl(url)) {
             headers['Referer'] = parsed.origin + '/';
         }
+        // Use responseType: 'stream' so servers that ignore Range (e.g. some 10Gbps mirrors)
+        // never buffer a full 1-2 GB video into RAM!
         const res = await axios.get(url, {
             headers,
-            responseType: 'arraybuffer',
+            responseType: 'stream',
             httpsAgent: browserHttpsAgent,
             signal: ac.signal,
             timeout: timeoutMs,
             maxRedirects: 10,
             validateStatus: () => true
         });
-        const dtSec = Math.max(0.05, (Date.now() - startMs) / 1000);
+        stream = res.data;
         const status = res.status;
         if (status !== 200 && status !== 206) {
+            try { stream.destroy(); } catch (_) {}
             return { ok: false, status, reason: `HTTP ${status}`, url };
         }
-        const buf = Buffer.from(res.data || []);
         const ct = String(res.headers['content-type'] || '').toLowerCase();
+        // Read up to 64 KB then immediately destroy stream
+        const buf = await new Promise((resolve) => {
+            const chunks = [];
+            let total = 0;
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                try { stream.destroy(); } catch (_) {}
+                resolve(Buffer.concat(chunks));
+            };
+            stream.on('data', (chunk) => {
+                const need = 65536 - total;
+                if (need <= 0) return finish();
+                chunks.push(chunk.length > need ? chunk.subarray(0, need) : chunk);
+                total += Math.min(chunk.length, need);
+                if (total >= 65536) finish();
+            });
+            stream.on('end', finish);
+            stream.on('error', finish);
+            stream.on('close', finish);
+        });
+        const dtSec = Math.max(0.05, (Date.now() - startMs) / 1000);
         const sample = buf.slice(0, 1024).toString('utf8').toLowerCase();
         if (ct.includes('text/html') || sample.includes('<!doctype') || sample.includes('<html') || sample.includes('just a moment...') || sample.includes('access denied')) {
             return { ok: false, status, reason: 'Returned HTML page instead of media', url };
@@ -293,6 +320,7 @@ async function probeDownloadCandidate(url, timeoutMs = 8000) {
             speedMBs: (buf.length / (1024 * 1024)) / dtSec
         };
     } catch (err) {
+        try { if (stream) stream.destroy(); } catch (_) {}
         return { ok: false, status: 0, reason: err.message || 'Probe failed', url };
     } finally {
         clearTimeout(timer);
