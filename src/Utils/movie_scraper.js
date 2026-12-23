@@ -7,6 +7,10 @@ const { getDomain, getHostPriority } = require('./domain_manager');
 const TMDB_API_KEY = process.env.TMDB_API_KEY || 'fc6d85b3839330e3458701b975195487';
 
 const browserHttpsAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
     ciphers: [
         'TLS_AES_128_GCM_SHA256',
         'TLS_AES_256_GCM_SHA384',
@@ -43,21 +47,256 @@ const HEADERS = {
     'Upgrade-Insecure-Requests': '1'
 };
 
-const PIXELDRAIN_WORKERS = [
-    'cdn.pixeldrain.eu.cc',
-    'pixeldrain.isuru.eu.org'
-];
-
+// NOTE: Old public community proxies (cdn.pixeldrain.eu.cc, pixeldrain.isuru.eu.org) are dead/hanging.
+// Use direct PixelDrain API endpoint (supports HTTP Range 206 resume & streaming),
+// or override via PIXELDRAIN_PROXY_URL env var if you host your own Cloudflare Worker.
 function applyPixeldrainWorkerProxy(url) {
     if (!url || typeof url !== 'string') return url;
     const match = url.match(/(?:pixeldrain\.[a-z]+|pd\d\.sriflix\.online|cdn\.pixeldrain\.eu\.cc|pixeldrain\.isuru\.eu\.org)\/(?:u\/|api\/file\/|file\/)?([a-zA-Z0-9_-]+)/i);
     if (match && match[1]) {
         const id = match[1];
         if (id.toLowerCase() !== 'u' && id.toLowerCase() !== 'api' && id.toLowerCase() !== 'file') {
-            return `https://cdn.pixeldrain.eu.cc/${id}`;
+            const customProxy = (process.env.PIXELDRAIN_PROXY_URL || '').trim().replace(/\/+$/, '');
+            if (customProxy) {
+                return `${customProxy}/${id}`;
+            }
+            return `https://pixeldrain.dev/api/file/${id}?download`;
         }
     }
     return url;
+}
+
+function isDirectMediaUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const lower = url.toLowerCase();
+    if (lower.includes('.r2.dev') ||
+        lower.includes('.r2.cloudflarestorage.com') ||
+        lower.includes('x-amz-signature=') ||
+        lower.includes('googleusercontent.com') ||
+        lower.includes('storage.googleapis.com') ||
+        lower.includes('backblazeb2.com') ||
+        /s3[\.\-][^/]*amazonaws\.com/.test(lower) ||
+        /pixeldrain\.[a-z]+\/api\/file\//.test(lower) ||
+        /gofile\.io\/download\//.test(lower)) {
+        return true;
+    }
+    try {
+        const p = new URL(url).pathname.toLowerCase();
+        if (/\.(mp4|mkv|zip|rar|7z|avi|mov|webm|m4v)$/.test(p)) return true;
+    } catch (_) {}
+    return false;
+}
+
+function isPresignedCloudUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    return /X-Amz-Signature=/i.test(url) ||
+           /cloudflarestorage\.com/i.test(url) ||
+           /\.r2\.dev/i.test(url) ||
+           /s3[\.\-].*amazonaws\.com/i.test(url) ||
+           /storage\.googleapis\.com/i.test(url) ||
+           /\.backblazeb2\.com/i.test(url);
+}
+
+function normalizeHubcloudUrl(url) {
+    if (!url || typeof url !== 'string') return url;
+    return url.replace(/gpdl\d*\.(hubcloud\.[a-z]+)/i, '$1');
+}
+
+function isChallengeHtml(body) {
+    if (!body || body.length < 200) return true;
+    const lower = body.slice(0, 8000).toLowerCase();
+    return lower.includes('just a moment...') ||
+           lower.includes('cf-browser-verification') ||
+           lower.includes('challenge-platform') ||
+           lower.includes('access denied') && lower.includes('cloudflare') ||
+           lower.includes('attention required! | cloudflare');
+}
+
+function classifyServerType(text, href) {
+    const t = `${text || ''} ${href || ''}`.toLowerCase();
+    if (t.includes('fslv2') || t.includes('fsl v2') || t.includes('fsl-v2') || t.includes('/box/') && t.includes('r2.cloudflarestorage')) {
+        return { type: 'FSLv2', key: 'fslv2' };
+    }
+    if ((t.includes('fsl') || t.includes('fastserver') || t.includes('r2.dev') || t.includes('r2.cloudflarestorage')) &&
+        !t.includes('fslv2') && !t.includes('fsl v2') && !t.includes('fsl-v2')) {
+        return { type: 'FSL', key: 'fsl' };
+    }
+    if (t.includes('10gbps') || t.includes('10 gbps') || t.includes('g-direct') || t.includes('gdirect') || t.includes('gpdl')) {
+        return { type: '10Gbps', key: '10gbps' };
+    }
+    if (t.includes('pixeldrain') || t.includes('pixelserver') || t.includes('sriflix')) {
+        return { type: 'Pixeldrain', key: 'pixeldrain' };
+    }
+    if (t.includes('gofile.io')) {
+        return { type: 'Gofile', key: 'gofile' };
+    }
+    return { type: 'Direct', key: 'direct' };
+}
+
+function extractDownloadButtonsFromHtml(html, baseUrl) {
+    const $ = cheerio.load(html || '');
+    const pxlScriptMatch = (html || '').match(/var\s+pxl\s*=\s*['"]([^'"]+)['"]/i);
+    const pxlOverrideUrl = (pxlScriptMatch && pxlScriptMatch[1]) ? applyPixeldrainWorkerProxy(pxlScriptMatch[1]) : null;
+
+    const results = [];
+    const seen = new Set();
+
+    $('h2 a.btn, div.card-body a.btn, a.btn, a[href]').each((_, el) => {
+        let href = $(el).attr('href');
+        const id = ($(el).attr('id') || '').toLowerCase();
+        const text = $(el).text().trim().replace(/\s+/g, ' ');
+        if (!href) return;
+
+        const lowerText = text.toLowerCase();
+        const lowerHref = href.toLowerCase();
+
+        // Skip navigation, ads, telegram, login, and non-download links
+        if (id === 'tgbtn' ||
+            lowerHref.startsWith('#') ||
+            lowerHref.startsWith('javascript:') ||
+            lowerHref.includes('/tg/') ||
+            lowerHref.includes('telegram') ||
+            lowerHref.includes('t.me') ||
+            lowerHref.includes('/admin') ||
+            lowerHref.includes('/login') ||
+            lowerHref.includes('one.one.one.one') ||
+            lowerHref.includes('hubcloud.fans') ||
+            lowerHref.includes('transfer.it') ||
+            lowerText.includes('telegram') ||
+            lowerText.includes('create an account') ||
+            lowerText.includes('login') ||
+            lowerText.includes('admin') ||
+            lowerText.includes('copy share link') ||
+            lowerText.includes('downoad') ||
+            lowerText.includes('idm') ||
+            lowerText.includes('ida') ||
+            lowerText.includes('vpn') ||
+            isAdLink(href, text)) {
+            return;
+        }
+
+        const isDownloadBtn = id === 's3' || id === 'fsl' || id === 'pxl-1' || id.startsWith('pxl') ||
+            $(el).hasClass('btn') ||
+            lowerText.includes('download') ||
+            lowerText.includes('fsl') ||
+            lowerText.includes('10gbps') ||
+            lowerText.includes('10 gbps') ||
+            lowerText.includes('pixelserver') ||
+            lowerText.includes('pixeldrain') ||
+            lowerText.includes('g-direct') ||
+            lowerText.includes('gofile') ||
+            isDirectMediaUrl(href);
+
+        if (!isDownloadBtn) return;
+
+        if (!href.startsWith('http')) {
+            try {
+                const parsed = new URL(baseUrl);
+                href = `${parsed.protocol}//${parsed.host}${href.startsWith('/') ? '' : '/'}${href}`;
+            } catch (_) {
+                return;
+            }
+        }
+
+        href = normalizeHubcloudUrl(href);
+        if (href.includes('pixeldrain') || href.includes('sriflix')) {
+            href = applyPixeldrainWorkerProxy(href);
+        }
+
+        if (isAdLink(href, text) || seen.has(href)) return;
+        seen.add(href);
+
+        const { type, key } = classifyServerType(text, href);
+        results.push({
+            text: text || `${type} Server`,
+            href,
+            type,
+            key
+        });
+    });
+
+    if (pxlOverrideUrl && !seen.has(pxlOverrideUrl)) {
+        seen.add(pxlOverrideUrl);
+        results.push({
+            text: 'PixelServer Direct',
+            href: pxlOverrideUrl,
+            type: 'Pixeldrain',
+            key: 'pixeldrain'
+        });
+    }
+
+    const hostPriority = getHostPriority();
+    results.sort((a, b) => {
+        const idxA = hostPriority.indexOf(a.key);
+        const idxB = hostPriority.indexOf(b.key);
+        const rankA = idxA !== -1 ? idxA : (a.key === 'direct' ? 500 : 999);
+        const rankB = idxB !== -1 ? idxB : (b.key === 'direct' ? 500 : 999);
+        return rankA - rankB;
+    });
+
+    return results;
+}
+
+async function probeDownloadCandidate(url, timeoutMs = 8000) {
+    const startMs = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+        const parsed = new URL(url);
+        const headers = {
+            'User-Agent': USER_AGENTS[0],
+            'Accept': '*/*',
+            'Range': 'bytes=0-65535'
+        };
+        if (!isPresignedCloudUrl(url)) {
+            headers['Referer'] = parsed.origin + '/';
+        }
+        const res = await axios.get(url, {
+            headers,
+            responseType: 'arraybuffer',
+            httpsAgent: browserHttpsAgent,
+            signal: ac.signal,
+            timeout: timeoutMs,
+            maxRedirects: 10,
+            validateStatus: () => true
+        });
+        const dtSec = Math.max(0.05, (Date.now() - startMs) / 1000);
+        const status = res.status;
+        if (status !== 200 && status !== 206) {
+            return { ok: false, status, reason: `HTTP ${status}`, url };
+        }
+        const buf = Buffer.from(res.data || []);
+        const ct = String(res.headers['content-type'] || '').toLowerCase();
+        const sample = buf.slice(0, 1024).toString('utf8').toLowerCase();
+        if (ct.includes('text/html') || sample.includes('<!doctype') || sample.includes('<html') || sample.includes('just a moment...') || sample.includes('access denied')) {
+            return { ok: false, status, reason: 'Returned HTML page instead of media', url };
+        }
+        let totalBytes = 0;
+        const cr = res.headers['content-range'];
+        if (cr) {
+            const m = String(cr).match(/\/(\d+)\s*$/);
+            if (m) totalBytes = parseInt(m[1], 10);
+        } else if (status === 200 && res.headers['content-length']) {
+            totalBytes = parseInt(res.headers['content-length'], 10) || 0;
+        }
+        const finalUrl = res.request?.res?.responseUrl || url;
+        return {
+            ok: true,
+            status,
+            url: finalUrl,
+            totalBytes,
+            contentType: ct,
+            contentDisposition: res.headers['content-disposition'] || '',
+            acceptRanges: String(res.headers['accept-ranges'] || '').toLowerCase().includes('bytes') || status === 206,
+            sampleBytes: buf.length,
+            elapsedSec: dtSec,
+            speedMBs: (buf.length / (1024 * 1024)) / dtSec
+        };
+    } catch (err) {
+        return { ok: false, status: 0, reason: err.message || 'Probe failed', url };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 function isAdLink(url, text = '') {
@@ -175,52 +414,52 @@ async function fetchHtmlWithRetry(url, parentUrl = null, customProxy = null) {
         };
     };
 
-    // Strategy 1 (Primary): FlareSolverr Cloudflare Bypass Service for WhatsApp Bot
-    const flareUrl = process.env.FLARESOLVERR_URL || 'http://localhost:8191/v1';
-    try {
-        console.log(`[MovieScraper] Fetching via FlareSolverr (Primary): ${currentUrl}`);
-        const fsRes = await axios.post(flareUrl, {
-            cmd: 'request.get',
-            url: currentUrl,
-            maxTimeout: 60000
-        }, {
-            headers: { 'Content-Type': 'application/json' },
-            timeout: 65000
-        });
-        if (fsRes.data && fsRes.data.status === 'ok' && fsRes.data.solution && fsRes.data.solution.response) {
-            const body = fsRes.data.solution.response;
-            if (body && body.length > 200 && !body.includes('Access Denied') && !body.includes('Just a moment...')) {
-                console.log(`[MovieScraper] FlareSolverr primary bypass succeeded for ${currentUrl}`);
-                return body;
-            }
-        }
-    } catch (fsErr) {
-        console.warn(`[MovieScraper] FlareSolverr primary fetch failed/unavailable: ${fsErr.message}. Falling back to direct browser request.`);
-        try {
-            await axios.post(flareUrl, { cmd: 'sessions.destroy', session: 'default' }, { timeout: 3000 });
-        } catch (_) {}
-    }
-
-    // Strategy 2 (Fallback): Direct request with browser TLS agent and dynamic headers (with retries)
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // Strategy 1 (Primary): Fast direct browser-header GET (0.2-1s vs 65s in FlareSolverr)
+    for (let attempt = 0; attempt < 2; attempt++) {
         try {
             const reqHeaders = buildHeaders(currentUrl, parentUrl, attempt);
             const res = await axios.get(currentUrl, {
                 headers: reqHeaders,
                 httpsAgent: browserHttpsAgent,
-                timeout: 12000,
+                timeout: 10000,
                 maxRedirects: 5,
                 validateStatus: (status) => status >= 200 && status < 400
             });
             if (res.data) {
                 const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-                if (body && body.length > 200 && !body.includes('Access Denied') && !body.includes('Just a moment...')) {
+                if (!isChallengeHtml(body)) {
                     return body;
                 }
             }
         } catch (err) {
-            // Retry next header/user-agent combination
+            // Fall through to FlareSolverr if blocked by Cloudflare/403/503/timeout
         }
+    }
+
+    // Strategy 2 (Fallback): FlareSolverr Cloudflare Bypass Service when direct GET is challenged/blocked
+    const flareUrl = process.env.FLARESOLVERR_URL || 'http://localhost:8191/v1';
+    try {
+        console.log(`[MovieScraper] Direct fetch blocked/challenged — trying FlareSolverr fallback: ${currentUrl}`);
+        const fsRes = await axios.post(flareUrl, {
+            cmd: 'request.get',
+            url: currentUrl,
+            maxTimeout: 45000
+        }, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 50000
+        });
+        if (fsRes.data && fsRes.data.status === 'ok' && fsRes.data.solution && fsRes.data.solution.response) {
+            const body = fsRes.data.solution.response;
+            if (!isChallengeHtml(body)) {
+                console.log(`[MovieScraper] FlareSolverr fallback succeeded for ${currentUrl}`);
+                return body;
+            }
+        }
+    } catch (fsErr) {
+        console.warn(`[MovieScraper] FlareSolverr fallback failed/unavailable: ${fsErr.message || 'unreachable'}`);
+        try {
+            await axios.post(flareUrl, { cmd: 'sessions.destroy', session: 'default' }, { timeout: 2000 });
+        } catch (_) {}
     }
 
     throw new Error(`Failed to fetch page HTML for ${url}`);
@@ -733,241 +972,258 @@ async function resolveLandingLink(url, parentUrl = null) {
 }
 
 /**
- * Extract direct download links from V-Cloud / HubCloud / Fastdl / Filebee pages
+ * Extract ALL direct download candidates from a V-Cloud / HubCloud / Fastdl / Filebee / Gofile page,
+ * sorted by configured hostPriority (with optional preferredServer promoted first).
+ * Supports both intermediate pages (double-atob / var url) AND direct HubCloud /box/... pages.
+ */
+async function extractAllDirectCandidates(url, preferredServer = null, parentUrl = null) {
+    console.log('[MovieScraper] Extracting all direct candidates from:', url);
+
+    if (isDirectMediaUrl(url)) {
+        const direct = (url.includes('pixeldrain') || url.includes('sriflix.online')) ? applyPixeldrainWorkerProxy(url) : url;
+        const { type, key } = classifyServerType('', direct);
+        return [{ type, key, text: `${type} Direct`, href: direct }];
+    }
+
+    if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
+        return [{ type: 'Pixeldrain', key: 'pixeldrain', text: 'PixelServer Direct', href: applyPixeldrainWorkerProxy(url) }];
+    }
+
+    url = normalizeHubcloudUrl(url);
+
+    // Remote VCloud Server (optional)
+    const vcloudServer = process.env.VCLOUD_SERVER;
+    const vcloudSecret = process.env.VCLOUD_SECRET || 'danie2026';
+    if (vcloudServer) {
+        try {
+            const remoteRes = await axios.get(`${vcloudServer}/suboptions`, {
+                params: { url, key: vcloudSecret },
+                timeout: 12000
+            });
+            if (remoteRes.data && remoteRes.data.success && Array.isArray(remoteRes.data.subOptions) && remoteRes.data.subOptions.length > 0) {
+                return remoteRes.data.subOptions.map(o => {
+                    const href = (o.href && (o.href.includes('pixeldrain') || o.href.includes('sriflix'))) ? applyPixeldrainWorkerProxy(o.href) : o.href;
+                    const { type, key } = classifyServerType(o.text, href);
+                    return { type, key, text: o.text || type, href };
+                });
+            }
+        } catch (remoteErr) {
+            console.warn(`[MovieScraper] Remote VCloud server failed: ${remoteErr.message}`);
+        }
+    }
+
+    if (url.includes('filebee.xyz')) {
+        const html = await fetchHtmlWithRetry(url, parentUrl);
+        const $ = cheerio.load(html);
+        const list = [];
+        $('a[href*="cdn-cgi/content"], a[href*="filepress"]').each((_, el) => {
+            const href = $(el).attr('href');
+            if (href) list.push({ type: 'Filebee', key: 'direct', text: $(el).text().trim() || 'Filebee Direct', href });
+        });
+        if (list.length > 0) return list;
+    }
+
+    if (url.includes('gofile.io')) {
+        const gofileLinks = await extractGofileDirectLink(url);
+        if (gofileLinks && gofileLinks.length > 0) {
+            return gofileLinks.map(l => ({ type: 'Gofile', key: 'gofile', text: l.text, href: l.href }));
+        }
+    }
+
+    if (url.includes('fastdl.zip')) {
+        const scriptContent = await fetchHtmlWithRetry(url, parentUrl);
+        const match = /reurl\s*=\s*['"]([^'"]+)['"]/i.exec(scriptContent);
+        if (match && match[1]) {
+            const reurl = match[1];
+            try {
+                const parsedUrl = new URL(reurl);
+                const linkParam = parsedUrl.searchParams.get('link');
+                if (linkParam) return [{ type: 'Direct', key: 'direct', text: 'FastDL Direct', href: linkParam }];
+            } catch (_) {}
+            return [{ type: 'Direct', key: 'direct', text: 'FastDL Direct', href: reurl }];
+        }
+    }
+
+    const html = await fetchHtmlWithRetry(url, parentUrl);
+    const $ = cheerio.load(html);
+
+    // Handle var reurl = "..."
+    const reurlMatch = html.match(/reurl\s*=\s*['"]([^'"]+)['"]/i);
+    if (reurlMatch && reurlMatch[1]) {
+        let target = reurlMatch[1];
+        try {
+            const parsedUrl = new URL(target);
+            const rParam = parsedUrl.searchParams.get('r');
+            const linkParam = parsedUrl.searchParams.get('link');
+            if (rParam) {
+                const decodedR = Buffer.from(rParam, 'base64').toString('utf8');
+                try {
+                    const subLink = new URL(decodedR).searchParams.get('link');
+                    target = subLink || decodedR;
+                } catch (_) {
+                    target = decodedR;
+                }
+            } else if (linkParam) {
+                target = linkParam;
+            }
+        } catch (_) {}
+        return [{ type: 'Direct', key: 'direct', text: 'Direct CDN Link', href: target }];
+    }
+
+    // Check if the page ALREADY has direct download buttons (e.g. HubCloud /box/... pages)
+    let rawButtons = extractDownloadButtonsFromHtml(html, url);
+    let pageBaseUrl = url;
+
+    // Look for inline JS double-atob / var url / /video/ redirect to the final button page
+    const scriptContent = $('script').text() || '';
+    let decodedLink = null;
+    const atobRegex = /atob\(\s*atob\(\s*['"]([^'"]+)['"]\s*\)\s*\)/g;
+    const match = atobRegex.exec(scriptContent);
+    if (match && match[1]) {
+        try {
+            const step1 = Buffer.from(match[1], 'base64').toString('utf8');
+            decodedLink = Buffer.from(step1, 'base64').toString('utf8');
+            console.log('[MovieScraper] Decoded double-atob link:', decodedLink);
+        } catch (e) {
+            console.error('[MovieScraper] Failed decoding double atob:', e.message);
+        }
+    }
+    if (!decodedLink) {
+        const matchVar = /var\s+url\s*=\s*['"]([^'"]+)['"]/i.exec(scriptContent);
+        if (matchVar && matchVar[1]) {
+            decodedLink = matchVar[1];
+            console.log('[MovieScraper] Decoded var url link:', decodedLink);
+        }
+    }
+    if (!decodedLink && url.includes('/video/')) {
+        const videoDl = $('div.vd > center > a').attr('href');
+        if (videoDl) decodedLink = videoDl;
+    }
+
+    if (decodedLink) {
+        if (!decodedLink.startsWith('http')) {
+            const parsed = new URL(url);
+            decodedLink = `${parsed.protocol}//${parsed.host}${decodedLink.startsWith('/') ? '' : '/'}${decodedLink}`;
+        }
+        decodedLink = normalizeHubcloudUrl(decodedLink);
+        if (decodedLink !== url) {
+            console.log('[MovieScraper] Fetching final download landing page:', decodedLink);
+            const dlHtml = await fetchHtmlWithRetry(decodedLink, url);
+            const dlButtons = extractDownloadButtonsFromHtml(dlHtml, decodedLink);
+            if (dlButtons.length > 0) {
+                rawButtons = dlButtons;
+                pageBaseUrl = decodedLink;
+            }
+        }
+    }
+
+    if (!rawButtons || rawButtons.length === 0) {
+        return [];
+    }
+
+    // Resolve Gofile and 10Gbps redirects into actual direct URLs
+    const expanded = [];
+    const seenFinal = new Set();
+    for (const btn of rawButtons) {
+        let candidateUrl = btn.href;
+        if (!candidateUrl.startsWith('http')) {
+            try {
+                const parsed = new URL(pageBaseUrl);
+                candidateUrl = `${parsed.protocol}//${parsed.host}${candidateUrl.startsWith('/') ? '' : '/'}${candidateUrl}`;
+            } catch (_) { continue; }
+        }
+        if (candidateUrl.includes('.fans')) continue;
+
+        if (btn.key === '10gbps') {
+            try {
+                let redirectUrl = await resolveFinalUrl(candidateUrl);
+                if (redirectUrl && redirectUrl.includes('link=')) {
+                    redirectUrl = decodeURIComponent(redirectUrl.split('link=')[1].split('&')[0]);
+                }
+                if (redirectUrl && redirectUrl.startsWith('http')) {
+                    candidateUrl = redirectUrl;
+                }
+            } catch (e) {
+                console.warn(`[MovieScraper] 10Gbps redirect resolution failed: ${e.message}`);
+            }
+        } else if (btn.key === 'gofile' && candidateUrl.includes('/d/')) {
+            try {
+                const gfLinks = await extractGofileDirectLink(candidateUrl);
+                if (gfLinks && gfLinks.length > 0 && gfLinks[0].href) {
+                    candidateUrl = gfLinks[0].href;
+                } else {
+                    continue; // Skip unresolvable Gofile folder pages
+                }
+            } catch (_) { continue; }
+        } else if (btn.key === 'pixeldrain' || candidateUrl.includes('pixeldrain') || candidateUrl.includes('sriflix')) {
+            candidateUrl = applyPixeldrainWorkerProxy(candidateUrl);
+        }
+
+        if (!seenFinal.has(candidateUrl)) {
+            seenFinal.add(candidateUrl);
+            expanded.push({ ...btn, href: candidateUrl });
+        }
+    }
+
+    // Promote user-requested preferredServer (e.g. from search fallback) to the front
+    if (preferredServer) {
+        const prefKey = classifyServerType(preferredServer, preferredServer).key;
+        expanded.sort((a, b) => {
+            const aMatch = a.key === prefKey || a.text.toLowerCase() === String(preferredServer).toLowerCase() ? 0 : 1;
+            const bMatch = b.key === prefKey || b.text.toLowerCase() === String(preferredServer).toLowerCase() ? 0 : 1;
+            return aMatch - bMatch;
+        });
+    }
+
+    return expanded;
+}
+
+/**
+ * Extract best verified direct download link from V-Cloud / HubCloud / Fastdl / Filebee pages.
+ * Probes candidates in parallel using HTTP Range 0-65535 (safe for Cloudflare R2 presigned URLs)
+ * so dead/HTML/403 mirrors are skipped automatically.
  */
 async function resolveVcloudLink(url, preferredServer = null, parentUrl = null) {
     try {
         console.log('[MovieScraper] Resolving V-Cloud/HubCloud link:', url);
+        const candidates = await extractAllDirectCandidates(url, preferredServer, parentUrl);
 
-        // Return direct video/file URLs immediately without fetching HTML
-        if (url.includes('.r2.dev') || url.includes('googleusercontent.com') || url.includes('pixeldrain') || url.includes('sriflix.online') || /\.(mp4|mkv|zip|rar|7z|avi)$/i.test(url)) {
-            console.log('[MovieScraper] URL is already a direct download video link:', url);
-            if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
-                return applyPixeldrainWorkerProxy(url);
-            }
-            return url;
+        if (!candidates || candidates.length === 0) {
+            throw new Error(`Could not extract direct download URL from page (${url}).`);
         }
 
-        // Remote VCloud Server (your PC via cloudflared tunnel) — highest priority
-        const vcloudServer = process.env.VCLOUD_SERVER;
-        const vcloudSecret = process.env.VCLOUD_SECRET || 'danie2026';
-        if (vcloudServer) {
-            try {
-                console.log(`[MovieScraper] Trying remote VCloud server: ${vcloudServer}`);
-                const remoteRes = await axios.get(`${vcloudServer}/resolve`, {
-                    params: { url, key: vcloudSecret },
-                    timeout: 15000
-                });
-                if (remoteRes.data && remoteRes.data.success && remoteRes.data.directUrl) {
-                    console.log(`[MovieScraper] Remote VCloud server resolved: ${remoteRes.data.directUrl}`);
-                    return remoteRes.data.directUrl;
+        if (candidates.length === 1) {
+            console.log(`[MovieScraper] ✅ Resolved direct link via [${candidates[0].type}]: ${candidates[0].href}`);
+            return candidates[0].href;
+        }
+
+        // Probe top candidates (up to 4) in parallel to pick a verified live & fast server
+        const toProbe = candidates.slice(0, 4);
+        const probeResults = await Promise.all(toProbe.map(async (c, idx) => {
+            const p = await probeDownloadCandidate(c.href, 8000);
+            return { candidate: c, probe: p, originalIdx: idx };
+        }));
+
+        const alive = probeResults.filter(r => r.probe.ok);
+        if (alive.length > 0) {
+            // Prefer the fastest alive candidate if it's significantly faster than the #1 priority,
+            // otherwise respect priority order.
+            alive.sort((a, b) => {
+                const aSpeed = a.probe.speedMBs || 0;
+                const bSpeed = b.probe.speedMBs || 0;
+                if (aSpeed > 0.2 && bSpeed > 0.2 && Math.max(aSpeed, bSpeed) / Math.min(aSpeed, bSpeed) >= 2.0) {
+                    return bSpeed - aSpeed;
                 }
-            } catch (remoteErr) {
-                console.warn(`[MovieScraper] Remote VCloud server failed: ${remoteErr.message}`);
-            }
-        }
-
-        // Handle Pixeldrain links directly
-        if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
-            return applyPixeldrainWorkerProxy(url);
-        }
-
-        // Normalize outdated gpdl2.hubcloud.cx / gpdl.hubcloud.cx to hubcloud.cx
-        if (url.includes('hubcloud.cx')) {
-            url = url.replace(/gpdl\d*\.hubcloud\.cx/, 'hubcloud.cx');
-        }
-
-        // 1. Handle Filebee links directly
-        if (url.includes('filebee.xyz')) {
-            const html = await fetchHtmlWithRetry(url, parentUrl);
-            const $ = cheerio.load(html);
-            const dlLink = $('a[href*="cdn-cgi/content"], a[href*="filepress"]').attr('href');
-            if (dlLink) {
-                console.log('[MovieScraper] Resolved direct Filebee link:', dlLink);
-                return dlLink;
-            }
-        }
-
-        // 2. Handle Fastdl direct link redirection
-        if (url.includes('fastdl.zip')) {
-            const scriptContent = await fetchHtmlWithRetry(url, parentUrl);
-            const reurlRegex = /reurl\s*=\s*['"]([^'"]+)['"]/i;
-            const match = reurlRegex.exec(scriptContent);
-            if (match && match[1]) {
-                const reurl = match[1];
-                try {
-                    const parsedUrl = new URL(reurl);
-                    const linkParam = parsedUrl.searchParams.get('link');
-                    if (linkParam) {
-                        console.log('[MovieScraper] Resolved direct Google User Content link from Fastdl:', linkParam);
-                        return linkParam;
-                    }
-                } catch (e) {}
-                console.log('[MovieScraper] Resolved Fastdl target:', reurl);
-                return reurl;
-            }
-        }
-
-        const html = await fetchHtmlWithRetry(url, parentUrl);
-        const $ = cheerio.load(html);
-
-        // 3. Look for inline JavaScript double base64 atob encoding or var url = '...'
-        const scriptContent = $('script').text() || '';
-        let decodedLink = null;
-
-        const atobRegex = /atob\(\s*atob\(\s*['"]([^'"]+)['"]\s*\)\s*\)/g;
-        let match = atobRegex.exec(scriptContent);
-        if (match && match[1]) {
-            try {
-                const step1 = Buffer.from(match[1], 'base64').toString('utf8');
-                decodedLink = Buffer.from(step1, 'base64').toString('utf8');
-                console.log('[MovieScraper] Decoded double-atob link:', decodedLink);
-            } catch (e) {
-                console.error('[MovieScraper] Failed decoding double atob:', e.message);
-            }
-        }
-
-        if (!decodedLink) {
-            const varUrlRegex = /var\s+url\s*=\s*['"]([^'"]+)['"]/i;
-            const matchVar = varUrlRegex.exec(scriptContent);
-            if (matchVar && matchVar[1]) {
-                decodedLink = matchVar[1];
-                console.log('[MovieScraper] Decoded var url link:', decodedLink);
-            }
-        }
-
-        if (!decodedLink && url.includes('/video/')) {
-            const videoDl = $('div.vd > center > a').attr('href');
-            if (videoDl) {
-                decodedLink = videoDl;
-            }
-        }
-
-        if (decodedLink) {
-            if (!decodedLink.startsWith('http')) {
-                const parsed = new URL(url);
-                decodedLink = `${parsed.protocol}//${parsed.host}${decodedLink.startsWith('/') ? '' : '/'}${decodedLink}`;
-            }
-
-            console.log('[MovieScraper] Fetching final download landing page:', decodedLink);
-            const dlHtml = await fetchHtmlWithRetry(decodedLink, url);
-            const dl$ = cheerio.load(dlHtml);
-
-            // Check for JS script override of Pixeldrain (e.g. var pxl = "https://pixeldrain.dev/u/...")
-            const pxlScriptMatch = dlHtml.match(/var\s+pxl\s*=\s*['"]([^'"]+)['"]/i);
-            let pxlOverrideUrl = null;
-            if (pxlScriptMatch && pxlScriptMatch[1]) {
-                pxlOverrideUrl = applyPixeldrainWorkerProxy(pxlScriptMatch[1]);
-                console.log('[MovieScraper] Found Pixeldrain JS override URL:', pxlOverrideUrl);
-            }
-
-            const finalLinks = [];
-            dl$('h2 a.btn, div.card-body a.btn, a.btn, a[href]').each((_, el) => {
-                const href = dl$(el).attr('href');
-                const text = dl$(el).text().trim();
-                if (href && (href.startsWith('http') || href.startsWith('/'))) {
-                    finalLinks.push({ text, href });
-                }
+                return a.originalIdx - b.originalIdx;
             });
-
-            // Categorize server links in fallback order: FSL (1st) -> FSLv2 (2nd) -> Pixeldrain (3rd) -> 10Gbps (4th)
-            const fslCandidate = finalLinks.find(l => {
-                const txt = `${l.text} ${l.href}`.toLowerCase();
-                return (txt.includes('fsl') || txt.includes('fsl server') || txt.includes('fastserver') || txt.includes('r2.dev')) && 
-                       !txt.includes('fslv2') && !txt.includes('fsl v2') && !txt.includes('fsl-v2');
-            });
-
-            const fslv2Candidate = finalLinks.find(l => {
-                const txt = `${l.text} ${l.href}`.toLowerCase();
-                return txt.includes('fslv2') || txt.includes('fsl v2') || txt.includes('fsl-v2');
-            });
-
-            let pixeldrainCandidate = finalLinks.find(l => {
-                const txt = `${l.text} ${l.href}`.toLowerCase();
-                return txt.includes('pixeldrain') || txt.includes('pixelserver') || txt.includes('sriflix');
-            });
-
-            if (pxlOverrideUrl) {
-                pixeldrainCandidate = { text: 'PixelServer (Cloudflare Proxy)', href: pxlOverrideUrl };
-            }
-
-            const g10gbpsCandidate = finalLinks.find(l => {
-                const txt = `${l.text} ${l.href}`.toLowerCase();
-                return txt.includes('10gbps') || txt.includes('10 gbps') || txt.includes('g-direct') || txt.includes('gdirect') || txt.includes('gpdl');
-            });
-
-            // Dynamically sort candidates based on user-configured hostPriority from domain_manager
-            const hostPriority = getHostPriority();
-            const candidateOrder = [
-                { type: 'FSL', key: 'fsl', item: fslCandidate },
-                { type: 'FSLv2', key: 'fslv2', item: fslv2Candidate },
-                { type: 'Pixeldrain', key: 'pixeldrain', item: pixeldrainCandidate },
-                { type: '10Gbps', key: '10gbps', item: g10gbpsCandidate }
-            ].filter(c => c.item !== undefined);
-
-            candidateOrder.sort((a, b) => {
-                const idxA = hostPriority.indexOf(a.key);
-                const idxB = hostPriority.indexOf(b.key);
-                const rankA = idxA !== -1 ? idxA : 999;
-                const rankB = idxB !== -1 ? idxB : 999;
-                return rankA - rankB;
-            });
-
-            if (candidateOrder.length === 0) {
-                throw new Error('No compatible V-Cloud download server found. Only FSL, FSLv2, Pixeldrain, and 10Gbps servers are supported.');
-            }
-
-            let resolvedDirectUrl = null;
-            let lastServerError = null;
-
-            for (const cand of candidateOrder) {
-                const best = cand.item;
-                let directUrl = best.href;
-                const bestText = `${best.text} ${best.href}`.toLowerCase();
-
-                if (!directUrl.startsWith('http')) {
-                    const parsed = new URL(decodedLink);
-                    directUrl = `${parsed.protocol}//${parsed.host}${directUrl.startsWith('/') ? '' : '/'}${directUrl}`;
-                }
-
-                if (cand.type === 'Pixeldrain' || directUrl.includes('pixeldrain') || directUrl.includes('pixel') || directUrl.includes('sriflix')) {
-                    directUrl = applyPixeldrainWorkerProxy(directUrl);
-                }
-
-                console.log(`[MovieScraper] Trying V-Cloud server [${cand.type}]: ${directUrl}`);
-
-                try {
-                    if (bestText.includes('10gbps') || bestText.includes('10 gbps') || bestText.includes('g-direct') || bestText.includes('gdirect') || bestText.includes('gpdl')) {
-                        // 10Gbps: Follow redirect chain, extract link= parameter
-                        let redirectUrl = await resolveFinalUrl(directUrl);
-                        if (redirectUrl && redirectUrl.includes('link=')) {
-                            redirectUrl = redirectUrl.split('link=')[1];
-                            if (redirectUrl.includes('&')) redirectUrl = redirectUrl.split('&')[0];
-                            redirectUrl = decodeURIComponent(redirectUrl);
-                        }
-                        directUrl = redirectUrl || directUrl;
-                    }
-
-                    if (directUrl && directUrl.startsWith('http') && !directUrl.includes('.fans')) {
-                        resolvedDirectUrl = directUrl;
-                        console.log(`[MovieScraper] ✅ Resolved direct link via [${cand.type}]: ${resolvedDirectUrl}`);
-                        return resolvedDirectUrl;
-                    }
-                } catch (candErr) {
-                    console.warn(`[MovieScraper] ⚠️ Server [${cand.type}] resolution failed: ${candErr.message}`);
-                    lastServerError = candErr.message;
-                }
-            }
-
-            throw new Error(`All V-Cloud server options (FSLv2, FSL, 10Gbps) failed to resolve. ${lastServerError || ''}`);
+            const winner = alive[0];
+            console.log(`[MovieScraper] ✅ Selected live server [${winner.candidate.type}] (${winner.probe.speedMBs.toFixed(2)} MB/s probe, ${winner.probe.totalBytes ? (winner.probe.totalBytes / 1048576).toFixed(1) + ' MB' : 'unknown size'}): ${winner.candidate.href}`);
+            return winner.candidate.href;
         }
 
-        const directBtn = $('a:contains("Download File")').attr('href') || $('a:contains("FSL Server")').attr('href');
-        if (directBtn) {
-            return directBtn;
-        }
-
-        throw new Error(`Could not extract direct download URL from V-Cloud page (${url}).`);
+        // If all probes failed (e.g., transient timeout), return highest-priority candidate anyway
+        console.warn(`[MovieScraper] ⚠️ All probes failed (${probeResults.map(r => `${r.candidate.type}:${r.probe.reason}`).join(', ')}). Falling back to [${candidates[0].type}].`);
+        return candidates[0].href;
     } catch (err) {
         console.error('[MovieScraper] V-Cloud resolution failed:', err.message);
         throw err;
@@ -1576,6 +1832,13 @@ async function extractSubOptions(url, parentUrl = null) {
                 }
                 return finalLinks;
             }
+        }
+
+        // Fallback: Parse direct download buttons right from the current page (e.g. HubCloud /box/... pages)
+        const directButtons = extractDownloadButtonsFromHtml(html, url);
+        if (directButtons.length > 0) {
+            console.log(`[MovieScraper] Extracted ${directButtons.length} direct server button(s) straight from page.`);
+            return directButtons.map(b => ({ text: b.text, href: b.href }));
         }
 
         return [];
@@ -2362,6 +2625,10 @@ async function searchMoviesAndSeries(query, origin = 'non-indian', options = {})
 module.exports = {
     browserHttpsAgent,
     applyPixeldrainWorkerProxy,
+    isDirectMediaUrl,
+    isPresignedCloudUrl,
+    probeDownloadCandidate,
+    extractAllDirectCandidates,
     isAdLink,
     fetchHtmlWithRetry,
     fetchTmdbMetadata,
