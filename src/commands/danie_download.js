@@ -2581,31 +2581,44 @@ class TaskQueueManager {
             cancelled: '🛑'
         };
 
+        const typeLabelMap = {
+            p_command: 'Post',
+            d_command: 'File',
+            search_download: 'File',
+            config_switch: 'Group',
+            listque: 'List'
+        };
+
         const shown = visible.length > 30 ? visible.slice(-30) : visible;
         const omitted = visible.length - shown.length;
 
         const lines = [];
         if (shown.length === 0) {
-            lines.push('• _Empty in last 24h_');
+            lines.push('No items in last 24h.');
         } else {
-            if (omitted > 0) lines.push(`• _(${omitted} older items hidden)_`);
-            for (const it of shown) {
+            if (omitted > 0) lines.push(`(${omitted} older items hidden)\n`);
+            shown.forEach((it, idx) => {
+                // Start a clean blank line before each .p Post so each Post + its File(s) read together
+                if (idx > 0 && it.type === 'p_command') {
+                    lines.push('');
+                }
                 const icon = iconMap[it.status] || '•';
+                const kind = typeLabelMap[it.type] || 'Task';
                 const filesTag = it.fileCount > 1 ? ` (${it.fileCount} files)` : '';
                 const progTag = (it.status === 'sending' && it.progress) ? ` [${it.progress}]` : '';
                 const targetTag = it.targetName && it.targetName !== targetStr ? ` → ${it.targetName}` : '';
-                const noteTag = (it.status === 'failed' || it.status === 'skipped') && it.note ? ` — _${it.note}_` : '';
-                lines.push(`• *#${it.seqNum}* ${icon} ${it.title}${filesTag}${progTag}${targetTag}${noteTag}`);
-            }
+                const noteTag = (it.status === 'failed' || it.status === 'skipped') && it.note ? ` - ${it.note}` : '';
+                lines.push(`${it.seqNum}. ${icon} ${kind} - ${it.title}${filesTag}${progTag}${targetTag}${noteTag}`);
+            });
         }
 
-        const counts = [`✅ ${doneCount}`, `⏳ ${sendingCount}`, `🕒 ${pendingCount}`];
-        if (otherCount > 0) counts.push(`⚠️ ${otherCount}`);
+        const counts = [`Done: ${doneCount}`, `Sending: ${sendingCount}`, `Pending: ${pendingCount}`];
+        if (otherCount > 0) counts.push(`Other: ${otherCount}`);
 
-        return `📋 *Queue (24h)* • → *${targetStr}*\n` +
-               `${counts.join('  |  ')}\n\n` +
+        return `*Queue (24h)* — ${targetStr}\n` +
+               `${counts.join(' | ')}\n\n` +
                `${lines.join('\n')}\n\n` +
-               `_\`.qdel <#>\` • \`.qedit <#> <cmd>\` • \`.skip\` • \`.c\`_`;
+               `.qdel <#>  |  .qedit <#> <cmd>  |  .skip  |  .c`;
     }
 }
 
@@ -6073,8 +6086,8 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
     const queuedTask = globalTaskQueue.add(task);
     if (wasBusy) {
         const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
-        const targetTag = currentGroupName ? ` → *${currentGroupName}*` : '';
-        await reply(`🕒 Queued *#${queuedTask.seqNum}* • ${shortTitle}${filesTag}${targetTag}`);
+        const targetTag = currentGroupName ? ` → ${currentGroupName}` : '';
+        await reply(`Queued #${queuedTask.seqNum} - File - ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
@@ -6150,8 +6163,8 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
     const queuedTask = globalTaskQueue.add(task);
     if (wasBusy) {
         const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
-        const targetTag = currentGroupName ? ` → *${currentGroupName}*` : '';
-        await reply(`🕒 Queued *#${queuedTask.seqNum}* • ${shortTitle}${filesTag}${targetTag}`);
+        const targetTag = currentGroupName ? ` → ${currentGroupName}` : '';
+        await reply(`Queued #${queuedTask.seqNum} - Post - ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
