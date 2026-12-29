@@ -10,7 +10,7 @@ if (fs.existsSync(envPath)) {
 const { killPreviousInstances } = require('./src/Utils/singleInstance');
 killPreviousInstances();
 
-const { uploadSessionToSupabase, downloadSessionFromSupabase, acquireBotLock, releaseBotLock, heartbeatBotLock } = require('./src/Utils/supabaseSession');
+const { uploadSessionToSupabase, downloadSessionFromSupabase, loadBotConfigFromSupabase, acquireBotLock, releaseBotLock, heartbeatBotLock } = require('./src/Utils/supabaseSession');
 const { initReleasesFromSupabase, startPeriodicSync, shutdownSync: shutdownReleasesSync } = require('./src/Utils/daily_releases');
 
 /**
@@ -257,6 +257,30 @@ async function startBot() {
     try {
         await downloadSessionFromSupabase(sessionDir);
         cleanCorruptedSessionFiles(sessionDir);
+
+        // Restore persistent bot config (configured target group/number & 24h queue history) from Supabase row id=3
+        // so it survives restarts AND fresh re-pairing!
+        try {
+            const cfg = await loadBotConfigFromSupabase();
+            if (cfg) {
+                const dsPath = path.join(sessionDir, 'download_settings.json');
+                if (cfg.download_settings && typeof cfg.download_settings === 'object') {
+                    const ds = cfg.download_settings;
+                    const hasTarget = (Array.isArray(ds.targets) && ds.targets.length > 0) || ds.groupJid || ds.privateJid;
+                    if (hasTarget) {
+                        fs.writeFileSync(dsPath, JSON.stringify(ds, null, 2), 'utf-8');
+                        console.log(`🎯 Restored configured download target(s) from Supabase: ${ds.groupName || ds.privateName || (ds.targets || []).map(t => t.name).join(', ')}`);
+                    }
+                }
+                const qhPath = path.join(sessionDir, 'queue_history.json');
+                if (cfg.queue_history && typeof cfg.queue_history === 'object') {
+                    fs.writeFileSync(qhPath, JSON.stringify(cfg.queue_history, null, 2), 'utf-8');
+                    console.log(`📋 Restored 24h queue history from Supabase (${(cfg.queue_history.items || []).length} item(s)).`);
+                }
+            }
+        } catch (cfgErr) {
+            console.warn('⚠️ Note: Bot config restore from Supabase failed:', cfgErr.message || cfgErr);
+        }
 
         // Backup valid session files from session/ to sess/ (NEVER overwrite session/ with stale sess/ files)
         syncDirectories(sessionDir, sessDir);

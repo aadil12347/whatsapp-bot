@@ -151,8 +151,10 @@ function extractDownloadButtonsFromHtml(html, baseUrl) {
         const lowerText = text.toLowerCase();
         const lowerHref = href.toLowerCase();
 
-        // Skip navigation, ads, telegram, login, and non-download links
+        // Skip navigation, ads, telegram, login, step-1 generate button, and non-download links
         if (id === 'tgbtn' ||
+            id === 'download' ||
+            lowerText.includes('generate direct download link') ||
             lowerHref.startsWith('#') ||
             lowerHref.startsWith('javascript:') ||
             lowerHref.includes('/tg/') ||
@@ -1127,6 +1129,15 @@ async function extractAllDirectCandidates(url, preferredServer = null, parentUrl
         const videoDl = $('div.vd > center > a').attr('href');
         if (videoDl) decodedLink = videoDl;
     }
+    // HubCloud 2-step flow (e.g. from nexdrive.beer): page has <a id="download" href="...?t=...">Generate Direct Download Link</a>
+    if (!decodedLink && (!rawButtons || rawButtons.length === 0)) {
+        const genBtnHref = $('a#download[href]').attr('href') ||
+                           $('a[href]:contains("Generate Direct Download Link")').attr('href');
+        if (genBtnHref && genBtnHref !== url) {
+            decodedLink = genBtnHref;
+            console.log('[MovieScraper] Following HubCloud step-1 generate button:', decodedLink);
+        }
+    }
 
     if (decodedLink) {
         if (!decodedLink.startsWith('http')) {
@@ -1759,6 +1770,14 @@ async function extractSubOptions(url, parentUrl = null) {
             const videoDl = $('div.vd > center > a').attr('href');
             if (videoDl) {
                 decodedLink = videoDl;
+            }
+        }
+        if (!decodedLink) {
+            const genBtnHref = $('a#download[href]').attr('href') ||
+                               $('a[href]:contains("Generate Direct Download Link")').attr('href');
+            if (genBtnHref && genBtnHref !== url) {
+                decodedLink = genBtnHref;
+                console.log('[MovieScraper] Following HubCloud step-1 generate button (subOptions):', decodedLink);
             }
         }
 

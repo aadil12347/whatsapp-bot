@@ -978,8 +978,8 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
         req.on('error', (err) => fail(err));
         req.on('timeout', () => fail(new Error(`Upload socket stalled on ${hostname} (inactivity timeout)`)));
 
-        // 2 MB read buffer keeps disk-to-TCP pipeline saturated without excessive heap/backpressure
-        readStream = fs.createReadStream(filePath, { highWaterMark: 2 * 1024 * 1024 });
+        // 4 MB read buffer saturates datacenter TCP pipelines on GitHub Actions
+        readStream = fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
         readStream.on('data', (chunk) => {
             bytesReadFromDisk += chunk.length;
         });
@@ -1236,18 +1236,8 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
                 // Connection dropped during primer — wait for reconnect and let main upload loop proceed
                 await waitForConnectionReady(conn, 65000, abortSignal);
             } else {
-                // Non-connection primer failure — fall back to sender's own chat
-                const senderFallback = cleanJid(sendOptions.senderJid || '');
-                if (senderFallback && senderFallback !== primaryJid) {
-                    console.log(`[DanieWatch] Primer failed. Falling back to sender chat: ${senderFallback}`);
-                    try {
-                        const fbConn = getLiveConn(conn);
-                        const fbMsg = await withTimeoutAndAbort(fbConn.sendMessage(senderFallback, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {}), uploadTimeoutMs, 'Fallback upload', abortSignal);
-                        return fbMsg;
-                    } catch (fbErr) {
-                        console.error(`[DanieWatch] Fallback to sender also failed:`, fbErr.message);
-                    }
-                }
+                // NEVER silently dump media meant for a configured target into personal notes / You chat!
+                console.warn(`[DanieWatch] Non-connection primer failure for ${primaryJid} — continuing main upload attempts to configured target (no You-chat fallback).`);
             }
         }
     }
@@ -1311,34 +1301,9 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
         }
     }
 
-    // --- FIX 3: Fallback using senderJid (not LID-based 'from') on LIVE socket ---
+    // --- FIX 3: NEVER silently send media meant for a configured group/number into personal notes / You chat ---
     if (!sentMsg || !sentMsg.key) {
-        const fallbackJid = cleanJid(sendOptions.senderJid || sendOptions.from || '');
-        if (fallbackJid && fallbackJid !== primaryJid) {
-            console.log(`[DanieWatch] All upload attempts failed. Falling back to sender chat: ${fallbackJid}`);
-            try {
-                const fbConn = await waitForConnectionReady(conn, 30000, abortSignal);
-                if (fbConn) {
-                    sentMsg = await withTimeoutAndAbort(
-                        fbConn.sendMessage(fallbackJid, filePayload, buildSendOpts(fbConn)),
-                        uploadTimeoutMs,
-                        'Fallback upload',
-                        abortSignal
-                    );
-                    if (sentMsg && sentMsg.key) {
-                        console.log(`[DanieWatch] Fallback upload succeeded to ${fallbackJid}`);
-                    }
-                }
-            } catch (fbErr) {
-                if (fbErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
-                    throw new Error('Aborted');
-                }
-                console.error(`[DanieWatch] Fallback upload to ${fallbackJid} also failed:`, fbErr.message);
-            }
-        }
-        if (!sentMsg || !sentMsg.key) {
-            throw new Error(`Failed to upload file to ${primaryJid} after ${maxUploadAttempts} attempts`);
-        }
+        throw new Error(`Failed to upload file to configured target ${primaryJid} after ${maxUploadAttempts} attempts`);
     }
 
     // Forward to additional targets using LIVE socket
@@ -1395,12 +1360,34 @@ function loadSettings() {
     return { mode: 'private', targets: [], groupJid: '', groupName: '', privateJid: '', privateName: '' };
 }
 
+let _configSyncTimer = null;
+function scheduleSupabaseConfigSync(partialConfig) {
+    if (_configSyncTimer) clearTimeout(_configSyncTimer);
+    _configSyncTimer = setTimeout(async () => {
+        _configSyncTimer = null;
+        try {
+            const { saveBotConfigToSupabase } = require('../Utils/supabaseSession');
+            const payload = { ...partialConfig };
+            if (typeof globalTaskQueue !== 'undefined' && globalTaskQueue && typeof globalTaskQueue.getPersistableState === 'function') {
+                payload.queue_history = globalTaskQueue.getPersistableState();
+            }
+            if (fs.existsSync(SETTINGS_PATH)) {
+                try { payload.download_settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')); } catch (_) {}
+            }
+            await saveBotConfigToSupabase(payload);
+        } catch (err) {
+            console.warn('[DanieDownload] Non-fatal Supabase config sync failed:', err.message);
+        }
+    }, 800);
+}
+
 function saveSettings(settings) {
     try {
         const dir = path.dirname(SETTINGS_PATH);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf-8');
         console.log('[DanieDownload] Settings saved:', settings);
+        scheduleSupabaseConfigSync({ download_settings: settings });
     } catch (err) {
         console.error('[DanieDownload] Failed to save settings:', err.message);
     }
@@ -1483,14 +1470,15 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     const args = [
         '--max-connection-per-server=16',
         '--split=16',
-        '--min-split-size=2M',
+        '--min-split-size=1M',
         '--file-allocation=none',
         '--stream-piece-selector=geom',
+        '--disable-ipv6=true',
         '--max-tries=8',
-        '--retry-wait=3',
+        '--retry-wait=2',
         '--connect-timeout=15',
-        '--timeout=30',
-        '--lowest-speed-limit=64K',
+        '--timeout=45',
+        '--lowest-speed-limit=32K',
         '--allow-overwrite=true',
         '--auto-file-renaming=false',
         '--continue=true',
@@ -2129,26 +2117,149 @@ const HDHUB4U_DOMAIN = process.env.HDHUB4U_DOMAIN || 'https://new3.hdhub4u.cl';
 const pendingDomainSelection = {};
 
 // =========================================================================
-//  TASK QUEUE MANAGER  Sequential FIFO execution for .p, .d, and searches
+//  TASK QUEUE MANAGER — 24h persistent queue with PERMANENT fixed #numbers
+//  Sequential FIFO execution for .p, .d, and searches
 // =========================================================================
+const QUEUE_HISTORY_PATH = path.join(__dirname, '..', '..', 'session', 'queue_history.json');
+const QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function shortenQueueTitle(raw, maxLen = 46) {
+    let s = String(raw || 'Media File')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\*/g, '')
+        .replace(/^[📥🎬🔀📋🔍⚡\s]+/, '')
+        .replace(/^Post:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!s) s = 'Media File';
+    if (s.length > maxLen) s = s.slice(0, maxLen - 1).trim() + '…';
+    return s;
+}
+
 class TaskQueueManager {
     constructor() {
         this.queue = [];
         this.activeTask = null;
         this.isProcessing = false;
-        this._cancelGeneration = 0;  // Incremented on every cancelAll() to guard against race conditions
+        this._cancelGeneration = 0;
+        this.nextSeqNum = 1;
+        this.history = [];
+        this._loadHistory();
+    }
+
+    _loadHistory() {
+        try {
+            if (fs.existsSync(QUEUE_HISTORY_PATH)) {
+                const parsed = JSON.parse(fs.readFileSync(QUEUE_HISTORY_PATH, 'utf-8'));
+                if (parsed && Array.isArray(parsed.items)) {
+                    const cutoff = Date.now() - QUEUE_RETENTION_MS;
+                    this.history = parsed.items.filter(it => it && typeof it.seqNum === 'number' && (it.finishedAt || it.addedAt || 0) >= cutoff);
+                    for (const it of this.history) {
+                        if (it.status === 'sending' || it.status === 'pending') {
+                            it.status = 'cancelled';
+                            it.note = it.note || 'Bot restarted';
+                            it.finishedAt = it.finishedAt || Date.now();
+                        }
+                    }
+                    const maxSeen = this.history.reduce((m, it) => Math.max(m, it.seqNum || 0), 0);
+                    this.nextSeqNum = Math.max(Number(parsed.nextSeqNum) || 1, maxSeen + 1);
+                    if (this.history.length === 0) {
+                        this.nextSeqNum = 1;
+                    }
+                }
+            }
+        } catch (err) {
+            console.warn('[QueueManager] Failed loading queue history:', err.message);
+        }
+    }
+
+    _pruneHistory() {
+        const cutoff = Date.now() - QUEUE_RETENTION_MS;
+        this.history = this.history.filter(it => {
+            if (!it) return false;
+            if (it.status === 'sending' || it.status === 'pending') return true;
+            return (it.finishedAt || it.addedAt || 0) >= cutoff;
+        });
+        if (this.history.length === 0 && !this.activeTask && this.queue.length === 0) {
+            this.nextSeqNum = 1;
+        }
+    }
+
+    getPersistableState() {
+        this._pruneHistory();
+        return {
+            nextSeqNum: this.nextSeqNum,
+            items: this.history.slice(-100)
+        };
+    }
+
+    _persistHistory() {
+        try {
+            const dir = path.dirname(QUEUE_HISTORY_PATH);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const state = this.getPersistableState();
+            fs.writeFileSync(QUEUE_HISTORY_PATH, JSON.stringify(state, null, 2), 'utf-8');
+            scheduleSupabaseConfigSync({ queue_history: state });
+        } catch (_) {}
+    }
+
+    _findHistoryBySeq(seqNum) {
+        return this.history.find(it => it && it.seqNum === seqNum) || null;
+    }
+
+    updateTitle(seqNum, newTitle) {
+        if (!seqNum || !newTitle) return;
+        const clean = shortenQueueTitle(newTitle);
+        if (!clean || /^Media File$/i.test(clean)) return;
+        const entry = this._findHistoryBySeq(seqNum);
+        if (entry) entry.title = clean;
+        if (this.activeTask && this.activeTask.seqNum === seqNum) {
+            this.activeTask.shortTitle = clean;
+        }
+        this._persistHistory();
+    }
+
+    updateProgress(seqNum, progressText) {
+        if (!seqNum) return;
+        const entry = this._findHistoryBySeq(seqNum);
+        if (entry) entry.progress = String(progressText || '').slice(0, 24);
     }
 
     add(task) {
-        task.id = Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        task.addedAt = Date.now();
+        this._pruneHistory();
+        const now = Date.now();
+        task.id = now + '_' + Math.random().toString(36).substring(2, 7);
+        task.addedAt = now;
+        task.seqNum = this.nextSeqNum++;
+        task.shortTitle = shortenQueueTitle(task.shortTitle || task.description);
+
+        this.history.push({
+            seqNum: task.seqNum,
+            id: task.id,
+            type: task.type || 'task',
+            title: task.shortTitle,
+            fileCount: task.fileCount || 1,
+            targetName: task.targetGroupName || '',
+            status: 'pending',
+            progress: '',
+            note: '',
+            addedAt: now,
+            startedAt: null,
+            finishedAt: null
+        });
 
         if (task.isListQue) {
-            // Remove any existing pending listque task so only 1 remains at the tail end
+            for (const old of this.queue.filter(t => t.isListQue)) {
+                const he = this._findHistoryBySeq(old.seqNum);
+                if (he) {
+                    he.status = 'cancelled';
+                    he.note = 'Replaced';
+                    he.finishedAt = now;
+                }
+            }
             this.queue = this.queue.filter(t => !t.isListQue);
             this.queue.push(task);
         } else {
-            // Normal task (.p, .d, etc.): insert BEFORE any pending listque task so listque stays last
             const listQueIdx = this.queue.findIndex(t => t.isListQue);
             if (listQueIdx !== -1) {
                 this.queue.splice(listQueIdx, 0, task);
@@ -2157,8 +2268,9 @@ class TaskQueueManager {
             }
         }
 
-        console.log(`[QueueManager] Added task "${task.description}" (ID: ${task.id}). Pending count: ${this.queue.length}`);
-        
+        this._persistHistory();
+        console.log(`[QueueManager] Added #${task.seqNum} "${task.shortTitle}" (ID: ${task.id}). Pending: ${this.queue.length}`);
+
         this.processNext();
         return task;
     }
@@ -2167,12 +2279,12 @@ class TaskQueueManager {
         if (this.isProcessing || this.queue.length === 0) return;
 
         this.isProcessing = true;
-        const myGeneration = this._cancelGeneration;  // Snapshot: if cancel happens mid-task, generation will differ
+        const myGeneration = this._cancelGeneration;
         const task = this.queue.shift();
         startSocketKeepAlive(getLiveConn(task?.conn));
-        
+
         const controller = new AbortController();
-        const ref = { filePath: null };
+        const ref = { filePath: null, seqNum: task.seqNum, skipped: false };
         this.activeTask = {
             ...task,
             controller,
@@ -2180,21 +2292,43 @@ class TaskQueueManager {
             startedAt: Date.now()
         };
 
-        console.log(`[QueueManager] Processing task: "${task.description}" (ID: ${task.id})`);
+        const histEntry = this._findHistoryBySeq(task.seqNum);
+        if (histEntry) {
+            histEntry.status = 'sending';
+            histEntry.startedAt = this.activeTask.startedAt;
+            histEntry.progress = '';
+            this._persistHistory();
+        }
+
+        console.log(`[QueueManager] Processing #${task.seqNum}: "${task.shortTitle}" (ID: ${task.id})`);
 
         try {
             await task.executeFn(controller.signal, ref);
-            console.log(`[QueueManager] Task completed successfully: "${task.description}"`);
+            if (histEntry) {
+                histEntry.status = 'done';
+                histEntry.progress = '';
+                histEntry.finishedAt = Date.now();
+            }
+            console.log(`[QueueManager] Task #${task.seqNum} completed: "${task.shortTitle}"`);
         } catch (err) {
+            if (histEntry) {
+                histEntry.finishedAt = Date.now();
+                histEntry.progress = '';
+                if (err.message === 'Aborted') {
+                    histEntry.status = ref.skipped ? 'skipped' : 'cancelled';
+                    histEntry.note = ref.skipped ? 'Skipped' : 'Cancelled';
+                } else {
+                    histEntry.status = 'failed';
+                    histEntry.note = String(err.message || 'Error').replace(/\s+/g, ' ').slice(0, 48);
+                }
+            }
             if (err.message === 'Aborted') {
-                console.log(`[QueueManager] Task aborted by user: "${task.description}"`);
+                console.log(`[QueueManager] Task #${task.seqNum} aborted (${ref.skipped ? 'skipped' : 'cancelled'}): "${task.shortTitle}"`);
             } else {
-                console.error(`[QueueManager] Task failed with error: "${task.description}" -> ${err.message}`);
+                console.error(`[QueueManager] Task #${task.seqNum} failed: "${task.shortTitle}" -> ${err.message}`);
             }
         } finally {
-            // Only clean up and continue if no cancel happened during this task's execution.
-            // If cancelAll() was called, it already reset state — we must NOT re-trigger processNext
-            // because that would pick up tasks from a new batch and overlap with new user commands.
+            this._persistHistory();
             if (this._cancelGeneration === myGeneration) {
                 this.activeTask = null;
                 this.isProcessing = false;
@@ -2203,42 +2337,57 @@ class TaskQueueManager {
                 }
                 setImmediate(() => this.processNext());
             } else {
-                console.log(`[QueueManager] Cancel detected during task execution (gen ${myGeneration} -> ${this._cancelGeneration}). Not continuing old chain.`);
+                console.log(`[QueueManager] Cancel detected (gen ${myGeneration} -> ${this._cancelGeneration}).`);
             }
         }
     }
 
     cancelAll(senderJid) {
-        // Increment generation so any in-flight processNext() knows it was cancelled
         this._cancelGeneration++;
+        const now = Date.now();
         const count = this.queue.length;
+        for (const t of this.queue) {
+            const he = this._findHistoryBySeq(t.seqNum);
+            if (he && he.status === 'pending') {
+                he.status = 'cancelled';
+                he.note = 'Cancelled';
+                he.finishedAt = now;
+            }
+        }
         this.queue = [];
 
         let activeAborted = false;
         if (this.activeTask) {
+            const he = this._findHistoryBySeq(this.activeTask.seqNum);
+            if (he) {
+                he.status = 'cancelled';
+                he.note = 'Cancelled';
+                he.finishedAt = now;
+            }
             try {
                 this.activeTask.controller.abort();
                 if (this.activeTask.ref && this.activeTask.ref.filePath) {
                     const fp = this.activeTask.ref.filePath;
                     if (fs.existsSync(fp)) {
-                        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+                        try { fs.unlinkSync(fp); } catch (_) {}
                     }
                 }
                 activeAborted = true;
             } catch (e) {}
             this.activeTask = null;
         }
-        // Reset processing state so new tasks can start fresh
         this.isProcessing = false;
         stopSocketKeepAlive();
+        this._persistHistory();
         return { count, activeAborted };
     }
 
     skipActive() {
         if (!this.activeTask) {
-            return { skipped: false, description: null, pendingCount: this.queue.length };
+            return { skipped: false, description: null, seqNum: null, pendingCount: this.queue.length };
         }
         const skippedTask = this.activeTask;
+        if (skippedTask.ref) skippedTask.ref.skipped = true;
         try {
             skippedTask.controller.abort();
             if (skippedTask.ref && skippedTask.ref.filePath) {
@@ -2250,159 +2399,213 @@ class TaskQueueManager {
         } catch (_) {}
         return {
             skipped: true,
-            description: skippedTask.description,
+            seqNum: skippedTask.seqNum,
+            description: skippedTask.shortTitle || skippedTask.description,
             pendingCount: this.queue.length
         };
     }
 
-    remove(index) {
-        const num = parseInt(index, 10);
-        if (isNaN(num) || num < 1 || num > this.queue.length) {
-            return null;
+    remove(seqInput) {
+        const num = parseInt(seqInput, 10);
+        if (isNaN(num) || num < 1) return { error: `Invalid queue number "${seqInput}". Check \`.que\`.` };
+
+        const idx = this.queue.findIndex(t => t.seqNum === num);
+        if (idx === -1) {
+            const hist = this._findHistoryBySeq(num);
+            if (hist) {
+                if (hist.status === 'sending') return { error: `*#${num}* is currently sending. Use \`.skip\`.` };
+                return { error: `*#${num}* is already *${hist.status}*.` };
+            }
+            return { error: `Queue item *#${num}* not found. Check \`.que\`.` };
         }
-        const removed = this.queue.splice(num - 1, 1)[0];
-        return removed;
+
+        const removed = this.queue.splice(idx, 1)[0];
+        const he = this._findHistoryBySeq(removed.seqNum);
+        if (he) {
+            he.status = 'cancelled';
+            he.note = 'Removed';
+            he.finishedAt = Date.now();
+        }
+        this._persistHistory();
+        return { item: removed };
     }
 
-    updateCommand(index, newCommandText, conn, mek, from, senderJid, reply) {
-        const num = parseInt(index, 10);
-        if (isNaN(num) || num < 1 || num > this.queue.length) {
-            return { error: `Invalid queue position ${index}. Total pending items in queue: ${this.queue.length}` };
+    async updateCommand(seqInput, newCommandText, conn, mek, from, senderJid, reply) {
+        const num = parseInt(seqInput, 10);
+        if (isNaN(num) || num < 1) {
+            return { error: `Invalid queue number "${seqInput}". Check \`.que\`.` };
+        }
+
+        const idx = this.queue.findIndex(t => t.seqNum === num);
+        if (idx === -1) {
+            const hist = this._findHistoryBySeq(num);
+            if (hist) return { error: `*#${num}* is already *${hist.status}* and cannot be edited.` };
+            return { error: `Queue item *#${num}* not found in pending queue.` };
         }
 
         const trimmed = (newCommandText || '').trim();
         let cmdPart = trimmed;
-        if (cmdPart.startsWith(PREFIX)) {
-            cmdPart = cmdPart.slice(PREFIX.length).trim();
-        }
+        if (cmdPart.startsWith(PREFIX)) cmdPart = cmdPart.slice(PREFIX.length).trim();
 
         const spaceIdx = cmdPart.indexOf(' ');
         const cmdName = spaceIdx !== -1 ? cmdPart.substring(0, spaceIdx).trim().toLowerCase() : cmdPart.toLowerCase();
         const cmdArgs = spaceIdx !== -1 ? cmdPart.substring(spaceIdx + 1).trim() : '';
+        const oldTask = this.queue[idx];
+        const histEntry = this._findHistoryBySeq(num);
 
-        if (cmdName === 'p') {
-            const executeFn = async (signal, ref) => {
-                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
-            };
-            const oldTask = this.queue[num - 1];
-            this.queue[num - 1] = {
+        if (cmdName === 'p' || cmdName === 'd') {
+            let shortcutGroup = null;
+            let effectiveArgs = cmdArgs;
+            const shortcutResult = extractGroupShortcut(cmdArgs);
+            if (shortcutResult) {
+                shortcutGroup = shortcutResult.shortcut;
+                effectiveArgs = shortcutResult.remainingArgs;
+            }
+            const overrideTargets = shortcutGroup
+                ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+                : oldTask.overrideTargets || null;
+
+            let title = oldTask.shortTitle;
+            let fileCount = 1;
+            try {
+                const fetched = await fetchLinkTitle(effectiveArgs);
+                if (fetched && fetched.title) title = shortenQueueTitle(fetched.title);
+                if (fetched && fetched.fileCount) fileCount = fetched.fileCount;
+            } catch (_) {}
+
+            const executeFn = cmdName === 'p'
+                ? async (signal, ref) => {
+                    await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, overrideTargets);
+                }
+                : async (signal, ref) => {
+                    await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, null, false, overrideTargets);
+                };
+
+            this.queue[idx] = {
                 ...oldTask,
-                description: `🎬 TMDB Task: .p ${cmdArgs.substring(0, 40)}...`,
+                type: cmdName === 'p' ? 'p_command' : 'd_command',
+                shortTitle: title,
+                description: cmdName === 'p' ? `🎬 *${title}*` : `📥 *${title}*`,
+                fileCount,
+                overrideTargets,
+                targetGroupName: shortcutGroup ? shortcutGroup.name : oldTask.targetGroupName,
                 commandText: trimmed,
                 executeFn
             };
-            return { success: true, item: this.queue[num - 1] };
-        } else if (cmdName === 'd') {
-            const executeFn = async (signal, ref) => {
-                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
-            };
-            const oldTask = this.queue[num - 1];
-            this.queue[num - 1] = {
-                ...oldTask,
-                description: `📥 Download Task: .d ${cmdArgs.substring(0, 40)}...`,
-                commandText: trimmed,
-                executeFn
-            };
-            return { success: true, item: this.queue[num - 1] };
+            if (histEntry) {
+                histEntry.title = title;
+                histEntry.fileCount = fileCount;
+                if (shortcutGroup) histEntry.targetName = shortcutGroup.name;
+            }
+            this._persistHistory();
+            return { success: true, item: this.queue[idx] };
         } else if (cmdName === 'config') {
-            // Allow editing a config_switch task in the queue
             const groupNum = parseInt(cmdArgs, 10);
             if (isNaN(groupNum) || groupNum < 1) {
-                return { error: `Invalid group number. Use: .qedit ${index} .config <group_number>` };
+                return { error: `Invalid group number. Use: .qedit ${num} .config <group_number>` };
             }
-            // We can't resolve group name here without async, so store a placeholder
-            // The actual group resolution happens at execution time
-            const oldTask = this.queue[num - 1];
             const newExecuteFn = async (signal, ref) => {
-                // Resolve group at execution time using live socket
                 let groupsObj = {};
                 try {
                     const liveConn = await waitForConnectionReady(conn, 30000, signal);
                     groupsObj = await liveConn.groupFetchAllParticipating();
                 } catch (_) {}
-                const groups = Object.values(groupsObj).map(g => ({
-                    jid: g.id,
-                    subject: g.subject || 'Unknown Group'
-                }));
+                const groups = Object.values(groupsObj).map(g => ({ jid: g.id, subject: g.subject || 'Unknown Group' }));
                 if (groupNum > groups.length) {
                     try { await reply(`❌ Group #${groupNum} not found. Only ${groups.length} group(s) available.`); } catch (_) {}
                     return;
                 }
                 const chosen = groups[groupNum - 1];
-                const chosenJid = chosen.jid.replace(/:.*@/, '@');
+                const chosenJid = cleanJid(chosen.jid);
                 const chosenName = chosen.subject;
-                const newSettings = {
+                saveSettings({
                     mode: 'group',
                     groupJid: chosenJid,
                     groupName: chosenName,
                     privateJid: '',
                     privateName: '',
                     targets: [{ jid: chosenJid, name: chosenName, type: 'group' }]
-                };
-                saveSettings(newSettings);
-                console.log(`[QueueManager] Config switch applied (edited): Group → ${chosenName} (${chosenJid})`);
-                try {
-                    await reply(`✅ *Group switched to:* 👥 *${chosenName}*\n\n_Subsequent tasks will send to this group._`);
-                } catch (_) {}
+                });
+                try { await reply(`✅ *Group switched to:* 👥 *${chosenName}*`); } catch (_) {}
             };
-            this.queue[num - 1] = {
+            const title = `Switch → Group #${groupNum}`;
+            this.queue[idx] = {
                 ...oldTask,
                 type: 'config_switch',
-                description: `🔀 Group Switch → *Group #${groupNum}*`,
+                shortTitle: title,
+                description: `🔀 ${title}`,
                 targetGroupName: `Group #${groupNum}`,
                 commandText: `.config ${cmdArgs}`,
                 executeFn: newExecuteFn
             };
-            return { success: true, item: this.queue[num - 1] };
+            if (histEntry) {
+                histEntry.title = title;
+                histEntry.targetName = `Group #${groupNum}`;
+            }
+            this._persistHistory();
+            return { success: true, item: this.queue[idx] };
         } else {
-            return { error: `Only .p, .d, or .config commands can be updated in queue.` };
+            return { error: 'Only .p, .d, or .config commands can be updated in queue.' };
         }
     }
 
     getStatus() {
-        // Show current active group target
-        let currentGroupStr = '';
+        this._pruneHistory();
+
+        let targetStr = 'Personal Chat';
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTargets = curSettings.targets.filter(t => t.type === 'group');
-                if (grpTargets.length > 0) {
-                    currentGroupStr = `\n👥 *Active Group:* ${grpTargets.map(t => `*${t.name}*`).join(', ')}`;
-                }
+                targetStr = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
-                currentGroupStr = `\n👥 *Active Group:* *${curSettings.groupName}*`;
+                targetStr = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                targetStr = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                targetStr = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
 
-        let activeStr = 'None';
-        if (this.activeTask) {
-            activeStr = `⚡ *[PROCESSING]* ${this.activeTask.description}`;
-            if (this.activeTask.linkUrl) {
-                activeStr += `\n       🔗 ${this.activeTask.linkUrl}`;
-            }
-            if (this.activeTask.targetGroupName) {
-                activeStr += `\n       👥 → *${this.activeTask.targetGroupName}*`;
+        const visible = [...this.history].sort((a, b) => a.seqNum - b.seqNum);
+        const doneCount = visible.filter(i => i.status === 'done').length;
+        const sendingCount = visible.filter(i => i.status === 'sending').length;
+        const pendingCount = visible.filter(i => i.status === 'pending').length;
+        const otherCount = visible.filter(i => ['failed', 'skipped', 'cancelled'].includes(i.status)).length;
+
+        const iconMap = {
+            done: '✅',
+            sending: '⏳',
+            pending: '🕒',
+            failed: '❌',
+            skipped: '⏭️',
+            cancelled: '🛑'
+        };
+
+        const shown = visible.length > 30 ? visible.slice(-30) : visible;
+        const omitted = visible.length - shown.length;
+
+        const lines = [];
+        if (shown.length === 0) {
+            lines.push('• _Empty in last 24h_');
+        } else {
+            if (omitted > 0) lines.push(`• _(${omitted} older items hidden)_`);
+            for (const it of shown) {
+                const icon = iconMap[it.status] || '•';
+                const filesTag = it.fileCount > 1 ? ` (${it.fileCount} files)` : '';
+                const progTag = (it.status === 'sending' && it.progress) ? ` [${it.progress}]` : '';
+                const targetTag = it.targetName && it.targetName !== targetStr ? ` → ${it.targetName}` : '';
+                const noteTag = (it.status === 'failed' || it.status === 'skipped') && it.note ? ` — _${it.note}_` : '';
+                lines.push(`• *#${it.seqNum}* ${icon} ${it.title}${filesTag}${progTag}${targetTag}${noteTag}`);
             }
         }
 
-        let pendingStr = 'No pending items in queue.';
-        if (this.queue.length > 0) {
-            pendingStr = this.queue.map((t, idx) => {
-                let line = `  \`${idx + 1}\`   ${t.description}`;
-                if (t.linkUrl) {
-                    line += `\n       🔗 ${t.linkUrl}`;
-                }
-                if (t.targetGroupName) {
-                    line += `\n       👥 → *${t.targetGroupName}*`;
-                }
-                return line;
-            }).join('\n\n');
-        }
+        const counts = [`✅ ${doneCount}`, `⏳ ${sendingCount}`, `🕒 ${pendingCount}`];
+        if (otherCount > 0) counts.push(`⚠️ ${otherCount}`);
 
-        return `📋 *Task Queue Status*${currentGroupStr}\n\n` +
-               `*Currently Processing:*\n${activeStr}\n\n` +
-               `*Pending in Queue (${this.queue.length}):*\n${pendingStr}\n\n` +
-               `_Use \`.c\` to cancel all, \`.qdel <num>\` to remove an item, or \`.qedit <num> <new_cmd>\` to update._`;
+        return `📋 *Queue (24h)* • → *${targetStr}*\n` +
+               `${counts.join('  |  ')}\n\n` +
+               `${lines.join('\n')}\n\n` +
+               `_\`.qdel <#>\` • \`.qedit <#> <cmd>\` • \`.skip\` • \`.c\`_`;
     }
 }
 
@@ -2437,41 +2640,60 @@ function getCleanFileNameFromUrl(urlStr) {
  * Returns { title, url } where title is the best available name.
  */
 async function fetchLinkTitle(rawInput) {
-    if (!rawInput) return { title: 'Media File', url: '' };
+    if (!rawInput) return { title: 'Media File', url: '', fileCount: 0 };
 
-    // Parse multiple items - use first URL found
     const items = parseQueryToItems(rawInput);
     const firstItem = items[0] || rawInput;
     const { customFilename, url } = parseDownloadItem(firstItem);
 
-    // If user already gave a custom name, use that
+    let fileCount = 0;
+    for (const it of items) {
+        const parsed = parseDownloadItem(it);
+        if (parsed.url && /^https?:\/\//i.test(parsed.url) && !/themoviedb\.org/i.test(parsed.url)) {
+            fileCount++;
+        }
+    }
+    if (fileCount === 0) fileCount = Math.max(1, items.length);
+
+    const tmdbCandidate = (customFilename && /themoviedb\.org/i.test(customFilename))
+        ? customFilename
+        : ((url && /themoviedb\.org/i.test(url)) ? url : '');
+
+    if (tmdbCandidate) {
+        const tmdbMatch = tmdbCandidate.match(/themoviedb\.org\/(movie|tv)\/(\d+)(?:[\-/]([^?#]+))?/i);
+        if (tmdbMatch) {
+            const mType = tmdbMatch[1].toLowerCase();
+            const tmdbId = tmdbMatch[2];
+            const seasonMatch = tmdbCandidate.match(/\/season\/(\d+)/i);
+            const seasonNum = seasonMatch ? parseInt(seasonMatch[1], 10) : null;
+            const displayDlUrl = (url && !/themoviedb\.org/i.test(url)) ? url : tmdbCandidate;
+            try {
+                const tmdbData = await withTimeoutAndAbort(fetchTmdbById(tmdbId, mType, seasonNum), 6000, 'TMDB title lookup');
+                if (tmdbData && tmdbData.title) {
+                    const yr = tmdbData.year && tmdbData.year !== 'N/A' ? ` (${tmdbData.year})` : '';
+                    const sTag = (mType === 'tv' && seasonNum !== null) ? ` S${String(seasonNum).padStart(2, '0')}` : '';
+                    return { title: `${tmdbData.title}${yr}${sTag}`, url: displayDlUrl, fileCount };
+                }
+            } catch (_) {}
+            const slug = (tmdbMatch[3] || '').replace(/\/season\/\d+.*/i, '');
+            if (slug) {
+                const titleFromSlug = decodeURIComponent(slug).replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).trim();
+                const sTag = (mType === 'tv' && seasonNum !== null) ? ` S${String(seasonNum).padStart(2, '0')}` : '';
+                return { title: `${titleFromSlug}${sTag}`, url: displayDlUrl, fileCount };
+            }
+            return { title: `TMDB #${tmdbId} (${mType})`, url: displayDlUrl, fileCount };
+        }
+    }
+
     if (customFilename && !customFilename.startsWith('http')) {
-        return { title: customFilename, url };
+        return { title: applyBranding(cleanFileName(customFilename)), url, fileCount };
     }
 
     const targetUrl = url || rawInput.trim();
-    if (!targetUrl.startsWith('http')) return { title: rawInput.substring(0, 60), url: targetUrl };
+    if (!targetUrl.startsWith('http')) return { title: rawInput.substring(0, 60), url: targetUrl, fileCount };
 
-    // TMDB URL: extract title from URL slug (instant, no network)
-    const tmdbMatch = targetUrl.match(/themoviedb\.org\/(movie|tv)\/(\d+)(?:[\-/]([^?#]+))?/i);
-    if (tmdbMatch) {
-        const slug = tmdbMatch[3] || '';
-        if (slug) {
-            // Convert URL slug "the-dark-knight" -> "The Dark Knight"
-            const titleFromSlug = decodeURIComponent(slug)
-                .replace(/[-_]/g, ' ')
-                .replace(/\b\w/g, c => c.toUpperCase())
-                .trim();
-            return { title: `🎬 ${titleFromSlug}`, url: targetUrl };
-        }
-        return { title: `🎬 TMDB #${tmdbMatch[2]} (${tmdbMatch[1]})`, url: targetUrl };
-    }
-
-    // Try to extract filename from URL path/params (no network)
     try {
         const parsedUrl = new URL(targetUrl);
-
-        // Check response-content-disposition or filename query param
         const rcdParam = parsedUrl.searchParams.get('response-content-disposition') || parsedUrl.searchParams.get('filename');
         if (rcdParam) {
             const cdMatch = rcdParam.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
@@ -2481,92 +2703,98 @@ async function fetchLinkTitle(rawInput) {
             if (cdMatch && cdMatch[1]) {
                 const paramName = decodeURIComponent(cdMatch[1].trim());
                 if (paramName && paramName.includes('.') && paramName.length > 3) {
-                    return { title: cleanFileName(paramName), url: targetUrl };
+                    return { title: applyBranding(cleanFileName(paramName)), url: targetUrl, fileCount };
                 }
             }
         }
-
-        // Check URL pathname for recognizable filename
         const urlPath = parsedUrl.pathname;
         const urlFile = urlPath.substring(urlPath.lastIndexOf('/') + 1);
         if (urlFile && urlFile.includes('.') && urlFile.length > 3 && !/^(index|download|d|file|get)\./i.test(urlFile)) {
-            return { title: cleanFileName(decodeURIComponent(urlFile)), url: targetUrl };
+            return { title: applyBranding(cleanFileName(decodeURIComponent(urlFile))), url: targetUrl, fileCount };
         }
     } catch (_) {}
 
-    // Lightweight HEAD request to get Content-Disposition filename (skip for presigned S3/R2 URLs)
     if (!isPresignedCloudUrl(targetUrl)) {
-    try {
-        const parsedHeadUrl = new URL(targetUrl);
-        const headResponse = await axios.head(targetUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Accept': '*/*',
-                'Referer': parsedHeadUrl.origin + '/'
-            },
-            httpsAgent: browserHttpsAgent,
-            timeout: 5000,
-            maxRedirects: 5,
-            validateStatus: (s) => s >= 200 && s < 400
-        });
-        const headCD = (headResponse.headers && headResponse.headers['content-disposition']) || '';
-        if (headCD) {
-            const cdMatch = headCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
-                         || headCD.match(/filename="([^"]+)"/i)
-                         || headCD.match(/filename=([^;\n"'\s]+)/i);
-            if (cdMatch && cdMatch[1]) {
-                const headFilename = decodeURIComponent(cdMatch[1].trim());
-                if (headFilename && headFilename.length > 1) {
-                    return { title: cleanFileName(headFilename), url: targetUrl };
+        try {
+            const parsedHeadUrl = new URL(targetUrl);
+            const headResponse = await axios.head(targetUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept': '*/*', 'Referer': parsedHeadUrl.origin + '/' },
+                httpsAgent: browserHttpsAgent,
+                timeout: 5000,
+                maxRedirects: 5,
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+            const headCD = (headResponse.headers && headResponse.headers['content-disposition']) || '';
+            if (headCD) {
+                const cdMatch = headCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
+                             || headCD.match(/filename="([^"]+)"/i)
+                             || headCD.match(/filename=([^;\n"'\s]+)/i);
+                if (cdMatch && cdMatch[1]) {
+                    const headFilename = decodeURIComponent(cdMatch[1].trim());
+                    if (headFilename && headFilename.length > 1) {
+                        return { title: applyBranding(cleanFileName(headFilename)), url: targetUrl, fileCount };
+                    }
                 }
             }
-        }
-        // Check final redirect URL for filename
-        const finalUrl = headResponse.request?.res?.responseUrl || headResponse.config?.url || '';
-        if (finalUrl && finalUrl !== targetUrl) {
-            try {
-                const finalPath = new URL(finalUrl).pathname;
-                const finalFile = finalPath.substring(finalPath.lastIndexOf('/') + 1);
-                if (finalFile && finalFile.includes('.') && finalFile.length > 3) {
-                    return { title: cleanFileName(decodeURIComponent(finalFile)), url: targetUrl };
-                }
-            } catch (_) {}
-        }
-    } catch (_) {}
+            const finalUrl = headResponse.request?.res?.responseUrl || headResponse.config?.url || '';
+            if (finalUrl && finalUrl !== targetUrl) {
+                try {
+                    const finalFile = new URL(finalUrl).pathname.split('/').pop();
+                    if (finalFile && finalFile.includes('.') && finalFile.length > 3) {
+                        return { title: applyBranding(cleanFileName(decodeURIComponent(finalFile))), url: targetUrl, fileCount };
+                    }
+                } catch (_) {}
+            }
+        } catch (_) {}
     }
 
-    // Last resort: lightweight GET to read HTML <title> (first 16KB only via Range)
-    try {
-        const getResponse = await axios.get(targetUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Range': 'bytes=0-16383' },
-            httpsAgent: browserHttpsAgent,
-            timeout: 5000,
-            maxRedirects: 5,
-            responseType: 'arraybuffer',
-            maxContentLength: 24576,
-            validateStatus: (s) => s >= 200 && s < 400
-        });
-        const ct = String(getResponse.headers?.['content-type'] || '').toLowerCase();
-        if (!ct || ct.includes('text/html')) {
-            const htmlSample = Buffer.from(getResponse.data).toString('utf8').substring(0, 16000);
-            const titleMatch = htmlSample.match(/<title[^>]*>([^<]+)<\/title>/i);
-            if (titleMatch && titleMatch[1]) {
-                let pageTitle = titleMatch[1].trim()
-                    .replace(/\s*[\|\-–—]\s*(Download|Free|Watch|Online|HD|Full|Movie|Series).*/i, '')
-                    .trim();
-                if (pageTitle.length > 3 && pageTitle.length < 120) {
-                    return { title: pageTitle, url: targetUrl };
+    if (!isPresignedCloudUrl(targetUrl)) {
+        try {
+            const getResponse = await axios.get(targetUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Range': 'bytes=0-16383' },
+                httpsAgent: browserHttpsAgent,
+                timeout: 5000,
+                maxRedirects: 5,
+                responseType: 'stream',
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+            const ct = String(getResponse.headers?.['content-type'] || '').toLowerCase();
+            if (!ct || ct.includes('text/html')) {
+                const htmlSample = await new Promise((resolve) => {
+                    const chunks = [];
+                    let total = 0;
+                    const done = () => {
+                        try { getResponse.data.destroy(); } catch (_) {}
+                        resolve(Buffer.concat(chunks).toString('utf8'));
+                    };
+                    getResponse.data.on('data', (c) => {
+                        chunks.push(c);
+                        total += c.length;
+                        if (total >= 16384) done();
+                    });
+                    getResponse.data.on('end', done);
+                    getResponse.data.on('error', done);
+                });
+                const titleMatch = htmlSample.match(/<title[^>]*>([^<]+)<\/title>/i);
+                if (titleMatch && titleMatch[1]) {
+                    let pageTitle = titleMatch[1].trim()
+                        .replace(/\s*[\|\-–—]\s*(Download|Free|Watch|Online|HD|Full|Movie|Series|Nexdrive|HubCloud).*/i, '')
+                        .trim();
+                    if (pageTitle.length > 3 && pageTitle.length < 140) {
+                        return { title: applyBranding(cleanFileName(pageTitle)), url: targetUrl, fileCount };
+                    }
                 }
+            } else {
+                try { getResponse.data.destroy(); } catch (_) {}
             }
-        }
-    } catch (_) {}
+        } catch (_) {}
+    }
 
-    // Fallback: use domain + path  
     try {
         const u = new URL(targetUrl);
-        return { title: `${u.hostname}${u.pathname.substring(0, 30)}`, url: targetUrl };
+        return { title: `${u.hostname}${u.pathname.substring(0, 24)}`, url: targetUrl, fileCount };
     } catch (_) {}
-    return { title: 'Media File', url: targetUrl };
+    return { title: 'Media File', url: targetUrl, fileCount };
 }
 
 async function sendTmdbPosterAndTrailer(conn, targets, title, mediaType = 'movie', seasonNum = null) {
@@ -3970,7 +4198,7 @@ function extractTitleFromFilename(fileName) {
     return name.trim();
 }
 
-async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, preferredServer = null, silentErrors = false) {
+async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, preferredServer = null, silentErrors = false, overrideTargets = null) {
     console.log("=== DOWNLOAD COMMAND TRIGGERED ===");
     console.log("q:", q);
     try {
@@ -3988,8 +4216,12 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
         const items = parseQueryToItems(q);
 
         const settings = loadSettings();
-        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(settings, senderJid);
+        const effectiveSettings = (Array.isArray(overrideTargets) && overrideTargets.length > 0)
+            ? { mode: overrideTargets[0].type || 'group', targets: overrideTargets }
+            : settings;
+        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(effectiveSettings, senderJid);
         const destJid = primaryJid;
+        console.log(`[DanieDownload] 🎯 Destination target(s): ${activeTargets.map(t => `${t.name || t.jid} (${cleanJid(t.jid)})`).join(', ')}`);
 
         const safeReply = async (textMsg) => {
             try {
@@ -4197,6 +4429,18 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
 
             // Notify user if single movie download starting
             const isMovieSingle = items.length === 1 && !/S\d+\s*E\d+|\bE\d+\b|\bEpisode\s*\d+/i.test(url) && !/S\d+\s*E\d+|\bE\d+\b|\bEpisode\s*\d+/i.test(q || '');
+            if (activeDownloadRef && activeDownloadRef.seqNum) {
+                if (tempFilename && !tempFilename.startsWith('file_')) {
+                    if (items.length === 1) {
+                        globalTaskQueue.updateTitle(activeDownloadRef.seqNum, applyBranding(cleanFileName(tempFilename)));
+                    } else {
+                        globalTaskQueue.updateProgress(activeDownloadRef.seqNum, `${i + 1}/${items.length}`);
+                    }
+                } else if (items.length > 1) {
+                    globalTaskQueue.updateProgress(activeDownloadRef.seqNum, `${i + 1}/${items.length}`);
+                }
+            }
+
             if (isMovieSingle && i === 0) {
                 try {
                     await reply('⏳ *Downloading, please wait . . .*');
@@ -4747,7 +4991,7 @@ let globalProgressState = {
     statusMsg: null
 };
 
-async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null) {
+async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, overrideTargets = null) {
     console.log("=== P COMMAND TRIGGERED ===");
     console.log("q:", q);
     try {
@@ -4764,7 +5008,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
             try { await reply(textMsg); } catch (_) {}
         };
 
-        const items = q.split(',').map(item => item.trim()).filter(Boolean);
+        const items = parseQueryToItems(q);
         
         let { customFilename: firstCustomName, url: firstUrl } = parseDownloadItem(items[0]);
         let tmdb = null;
@@ -4797,8 +5041,18 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
         }
 
         const settings = loadSettings();
-        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(settings, senderJid);
+        const effectiveSettings = (Array.isArray(overrideTargets) && overrideTargets.length > 0)
+            ? { mode: overrideTargets[0].type || 'group', targets: overrideTargets }
+            : settings;
+        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(effectiveSettings, senderJid);
         const destJid = primaryJid;
+        console.log(`[DanieDownload] 🎯 Destination target(s): ${activeTargets.map(t => `${t.name || t.jid} (${cleanJid(t.jid)})`).join(', ')}`);
+
+        if (activeDownloadRef && activeDownloadRef.seqNum && tmdb && tmdb.title) {
+            const yr = tmdb.year && tmdb.year !== 'N/A' ? ` (${tmdb.year})` : '';
+            const sTag = (mediaType === 'tv' && specifiedSeason !== null) ? ` S${String(specifiedSeason).padStart(2, '0')}` : '';
+            globalTaskQueue.updateTitle(activeDownloadRef.seqNum, `${tmdb.title}${yr}${sTag}`);
+        }
 
         // Auto-register to Daily Releases Tracker (1 AM reset)
         try {
@@ -5029,7 +5283,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
             const downloadQuery = downloadItems.join(', ');
             console.log(`[DanieWatch] Executing media downloads for .p command: ${downloadQuery}`);
             await updatePStatus(`⏳ *[3/3] Initializing media download(s)...*`, true);
-            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true);
+            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true, overrideTargets);
             await updatePStatus(`✅ *[3/3] Completed processing for:* *${tmdb.title}*`, true);
         } else {
             await updatePStatus(`✅ *Processing completed for:* *${tmdb.title}*`, true);
@@ -5756,7 +6010,6 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         return reply('❌ Please provide a download link!\n*Example:* \`.d https://example.com/file.mp4\`\n\n*Group shortcuts:* \`.d i link\` \`.d e link\` \`.d c link\` \`.d k link\` \`.d l link\`');
     }
 
-    // Check for group shortcut letter (e.g. .d i link, .d e link)
     let shortcutGroup = null;
     let effectiveArgs = args.trim();
     const shortcutResult = extractGroupShortcut(args);
@@ -5765,18 +6018,22 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         effectiveArgs = shortcutResult.remainingArgs;
     }
 
-    // Fetch proper title for queue display
+    const overrideTargets = shortcutGroup
+        ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+        : null;
+
     let linkTitle = 'Media File';
+    let fileCount = 1;
     let displayUrl = effectiveArgs;
     try {
         const fetched = await fetchLinkTitle(effectiveArgs);
         linkTitle = fetched.title || 'Media File';
+        fileCount = fetched.fileCount || 1;
         displayUrl = fetched.url || effectiveArgs;
     } catch (_) {
         linkTitle = getCleanFileNameFromUrl(effectiveArgs);
     }
 
-    // Determine target group: shortcut overrides global config
     let currentGroupName = '';
     if (shortcutGroup) {
         currentGroupName = shortcutGroup.name;
@@ -5784,51 +6041,40 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTarget = curSettings.targets.find(t => t.type === 'group');
-                if (grpTarget) currentGroupName = grpTarget.name;
+                currentGroupName = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
                 currentGroupName = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                currentGroupName = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                currentGroupName = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
     }
 
+    const shortTitle = shortenQueueTitle(linkTitle);
     const task = {
         type: 'd_command',
-        description: `📥 *${linkTitle}*`,
+        shortTitle,
+        fileCount,
+        description: `📥 *${shortTitle}*`,
         linkUrl: displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl,
         targetGroupName: currentGroupName || undefined,
+        overrideTargets,
         commandText: `.d ${args}`,
         senderJid,
         from,
+        conn,
         executeFn: async (signal, ref) => {
-            // If shortcut group specified, temporarily switch settings for this task
-            let originalSettings = null;
-            if (shortcutGroup) {
-                originalSettings = loadSettings();
-                const tempSettings = {
-                    mode: 'group',
-                    groupJid: shortcutGroup.jid,
-                    groupName: shortcutGroup.name,
-                    privateJid: '',
-                    privateName: '',
-                    targets: [{ jid: shortcutGroup.jid, name: shortcutGroup.name, type: 'group' }]
-                };
-                saveSettings(tempSettings);
-            }
-            try {
-                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
-            } finally {
-                // Restore original settings after task completes (if shortcut was used)
-                if (originalSettings) {
-                    saveSettings(originalSettings);
-                }
-            }
+            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, null, false, overrideTargets);
         }
     };
+    const wasBusy = !!(globalTaskQueue.activeTask && globalTaskQueue.isProcessing);
     const queuedTask = globalTaskQueue.add(task);
-    if (globalTaskQueue.activeTask && globalTaskQueue.activeTask.id !== queuedTask.id) {
-        const groupLabel = currentGroupName ? `\n👥 → *${currentGroupName}*` : '';
-        await reply(`📥 *Task Added to Queue* (Position #${globalTaskQueue.queue.length}):\n📌 *${linkTitle}*\n🔗 ${displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl}${groupLabel}`);
+    if (wasBusy) {
+        const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
+        const targetTag = currentGroupName ? ` → *${currentGroupName}*` : '';
+        await reply(`🕒 Queued *#${queuedTask.seqNum}* • ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
@@ -5837,7 +6083,6 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         return reply('❌ Please provide a TMDB link and download url(s)!\n*Example:* \`.p https://themoviedb.org/movie/123 = https://link.com\`\n\n*Group shortcuts:* \`.p i link\` \`.p e link\` \`.p c link\` \`.p k link\` \`.p l link\`');
     }
 
-    // Check for group shortcut letter (e.g. .p i link, .p e link)
     let shortcutGroup = null;
     let effectiveArgs = args.trim();
     const shortcutResult = extractGroupShortcut(args);
@@ -5846,12 +6091,17 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         effectiveArgs = shortcutResult.remainingArgs;
     }
 
-    // Extract TMDB title from the URL for professional queue display
+    const overrideTargets = shortcutGroup
+        ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+        : null;
+
     let pLabel = '';
+    let fileCount = 1;
     let displayUrl = '';
     try {
         const fetched = await fetchLinkTitle(effectiveArgs);
         pLabel = fetched.title || '';
+        fileCount = fetched.fileCount || 1;
         displayUrl = fetched.url || '';
     } catch (_) {}
 
@@ -5861,7 +6111,6 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         pLabel = tmdbUrl.length > 60 ? tmdbUrl.substring(0, 57) + '...' : tmdbUrl;
     }
 
-    // Determine target group: shortcut overrides global config
     let currentGroupName = '';
     if (shortcutGroup) {
         currentGroupName = shortcutGroup.name;
@@ -5869,51 +6118,40 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTarget = curSettings.targets.find(t => t.type === 'group');
-                if (grpTarget) currentGroupName = grpTarget.name;
+                currentGroupName = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
                 currentGroupName = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                currentGroupName = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                currentGroupName = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
     }
 
+    const shortTitle = shortenQueueTitle(pLabel);
     const task = {
         type: 'p_command',
-        description: `🎬 Post: *${pLabel}*`,
+        shortTitle,
+        fileCount,
+        description: `🎬 *${shortTitle}*`,
         linkUrl: displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl,
         targetGroupName: currentGroupName || undefined,
+        overrideTargets,
         commandText: `.p ${args}`,
         senderJid,
         from,
+        conn,
         executeFn: async (signal, ref) => {
-            // If shortcut group specified, temporarily switch settings for this task
-            let originalSettings = null;
-            if (shortcutGroup) {
-                originalSettings = loadSettings();
-                const tempSettings = {
-                    mode: 'group',
-                    groupJid: shortcutGroup.jid,
-                    groupName: shortcutGroup.name,
-                    privateJid: '',
-                    privateName: '',
-                    targets: [{ jid: shortcutGroup.jid, name: shortcutGroup.name, type: 'group' }]
-                };
-                saveSettings(tempSettings);
-            }
-            try {
-                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
-            } finally {
-                // Restore original settings after task completes (if shortcut was used)
-                if (originalSettings) {
-                    saveSettings(originalSettings);
-                }
-            }
+            await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, overrideTargets);
         }
     };
+    const wasBusy = !!(globalTaskQueue.activeTask && globalTaskQueue.isProcessing);
     const queuedTask = globalTaskQueue.add(task);
-    if (globalTaskQueue.activeTask && globalTaskQueue.activeTask.id !== queuedTask.id) {
-        const groupLabel = currentGroupName ? `\n👥 → *${currentGroupName}*` : '';
-        await reply(`🎬 *Task Added to Queue* (Position #${globalTaskQueue.queue.length}):\n📌 *${pLabel}*${displayUrl ? '\n🔗 ' + (displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl) : ''}${groupLabel}`);
+    if (wasBusy) {
+        const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
+        const targetTag = currentGroupName ? ` → *${currentGroupName}*` : '';
+        await reply(`🕒 Queued *#${queuedTask.seqNum}* • ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
@@ -5993,7 +6231,7 @@ DANIE_COMMANDS['skip'] = async (conn, mek, from, senderJid, args, reply) => {
     const nextMsg = res.pendingCount > 0
         ? `\n▶️ Continuing automatically with the next queued task (*${res.pendingCount}* remaining).`
         : `\n✅ Queue is now idle.`;
-    await reply(`⏭️ *Skipped Active Task:*\n📌 ${res.description}${nextMsg}`);
+    await reply(`⏭️ Skipped *${res.seqNum ? '#' + res.seqNum : 'task'}*: *${res.description}*${nextMsg}`);
 };
 DANIE_COMMANDS['next'] = DANIE_COMMANDS['skip'];
 DANIE_COMMANDS['skipcurrent'] = DANIE_COMMANDS['skip'];
@@ -6007,34 +6245,34 @@ DANIE_COMMANDS['qstatus'] = DANIE_COMMANDS['que'];
 
 DANIE_COMMANDS['qdel'] = async (conn, mek, from, senderJid, args, reply) => {
     if (!args || !args.trim()) {
-        return reply('❌ Please specify the queue item number to delete (e.g. \`.qdel 1\`).');
+        return reply('❌ Please specify the fixed queue #number (e.g. \`.qdel 4\`).');
     }
-    const removed = globalTaskQueue.remove(args.trim());
-    if (removed) {
-        await reply(`✅ Removed item from queue:\n📌 *${removed.description}*`);
+    const res = globalTaskQueue.remove(args.trim());
+    if (res && res.item) {
+        await reply(`🛑 Removed *#${res.item.seqNum}*: *${res.item.shortTitle || res.item.description}*`);
     } else {
-        await reply(`❌ Invalid queue position. Use \`.que\` to check active queue items.`);
+        await reply(`❌ ${(res && res.error) || 'Invalid queue number.'}`);
     }
 };
 DANIE_COMMANDS['qremove'] = DANIE_COMMANDS['qdel'];
 
 DANIE_COMMANDS['qedit'] = async (conn, mek, from, senderJid, args, reply) => {
     if (!args || !args.trim()) {
-        return reply('❌ Usage: \`.qedit <number> <new_command>\`\nExample: \`.qedit 1 .p https://tmdb.org/... = link\`');
+        return reply('❌ Usage: \`.qedit <#> <new_command>\`\nExample: \`.qedit 4 .p https://themoviedb.org/movie/550 = link\`');
     }
     const parts = args.trim().split(/\s+/);
     const indexNum = parts[0];
     const newCmd = parts.slice(1).join(' ');
 
     if (!newCmd) {
-        return reply('❌ Please provide the new command string after the index number.');
+        return reply('❌ Please provide the new command string after the queue #number.');
     }
 
-    const res = globalTaskQueue.updateCommand(indexNum, newCmd, conn, mek, from, senderJid, reply);
+    const res = await globalTaskQueue.updateCommand(indexNum, newCmd, conn, mek, from, senderJid, reply);
     if (res.error) {
         await reply(`❌ ${res.error}`);
     } else {
-        await reply(`✅ Updated queue item #${indexNum}:\n📌 *${res.item.description}*`);
+        await reply(`✅ Updated *#${res.item.seqNum}*: *${res.item.shortTitle || res.item.description}*`);
     }
 };
 
