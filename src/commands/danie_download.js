@@ -8,7 +8,7 @@ const https = require('https');
 const http = require('http');
 const NodeCache = require('node-cache');
 const fileType = require('file-type');
-const { browserHttpsAgent, applyPixeldrainWorkerProxy, isAdLink, fetchHtmlWithRetry, fetchTmdbMetadata, fetchTmdbById, downloadYoutubeVideoUrl, scrapePostPage, resolveLandingLink, resolveVcloudLink, resolveFinalUrl, scrapeAllPostLinks, extractDirectDownloadLinks, extractSubOptions, searchHdhub4u, extractSeriesVcloudLinks } = require('../Utils/movie_scraper');
+const { browserHttpsAgent, applyPixeldrainWorkerProxy, isDirectMediaUrl, isPresignedCloudUrl, probeDownloadCandidate, extractAllDirectCandidates, isAdLink, fetchHtmlWithRetry, fetchTmdbMetadata, fetchTmdbById, downloadYoutubeVideoUrl, scrapePostPage, resolveLandingLink, resolveVcloudLink, resolveFinalUrl, scrapeAllPostLinks, extractDirectDownloadLinks, extractSubOptions, searchHdhub4u, extractSeriesVcloudLinks } = require('../Utils/movie_scraper');
 const { searchStreamImdb, getMediaDetails, getEpisodeEmbedUrl, resolveStreamOptions, downloadStreamWithFFmpeg, verifyMediaFile } = require('../Utils/streamimdb_scraper');
 const { getDomain, getDomains, setDomain } = require('../Utils/domain_manager');
 
@@ -508,42 +508,108 @@ function getFFmpegPath() {
     return 'ffmpeg';
 }
 
+let _ffprobeAvailable = null;
+function isFFprobeAvailable() {
+    if (_ffprobeAvailable !== null) return _ffprobeAvailable;
+    try {
+        execSync('ffprobe -version', { stdio: 'ignore', timeout: 5000 });
+        _ffprobeAvailable = true;
+    } catch (_) {
+        _ffprobeAvailable = false;
+    }
+    return _ffprobeAvailable;
+}
+
+/**
+ * Verifies a video file's container is valid and playable via ffprobe.
+ * Returns { ok: true, duration, format } if valid (or ffprobe unavailable),
+ * or { ok: false, reason } if corrupted/truncated.
+ */
+async function verifyVideoContainerIntegrity(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) {
+        return { ok: false, reason: 'File missing on disk' };
+    }
+    if (!isFFprobeAvailable()) {
+        return { ok: true, skipped: true };
+    }
+    try {
+        const inStr = JSON.stringify(filePath);
+        const cmd = `ffprobe -v error -show_entries format=format_name,duration,size -of json ${inStr}`;
+        const { stdout } = await execAsync(cmd, { timeout: 20000, maxBuffer: 1024 * 1024 * 2 });
+        const parsed = JSON.parse(stdout || '{}');
+        const fmt = parsed.format || {};
+        const dur = parseFloat(fmt.duration || '0');
+        if (!fmt.format_name || isNaN(dur) || dur <= 0) {
+            return { ok: false, reason: `Invalid video container/duration (${fmt.format_name || 'unknown'}, duration=${fmt.duration || 0})` };
+        }
+        return { ok: true, format: fmt.format_name, duration: dur };
+    } catch (err) {
+        return { ok: false, reason: `ffprobe failed: ${(err.message || '').slice(0, 180)}` };
+    }
+}
+
 async function remuxFileToFaststart(filePath) {
     if (!filePath || !fs.existsSync(filePath)) return false;
+    const origSize = fs.statSync(filePath).size;
+    if (origSize <= 0) return false;
     const tmpFixed = filePath + '.fixed.mp4';
     const ffmpegBin = getFFmpegPath();
     const binStr = JSON.stringify(ffmpegBin);
     const inStr = JSON.stringify(filePath);
     const outStr = JSON.stringify(tmpFixed);
 
-    // 1. First attempt: Stream copy with faststart (+faststart moov atom relocation)
+    // 1. Lossless stream copy with faststart (+faststart moov atom relocation), preserving all tracks
     try {
-        const cmdCopy = `${binStr} -y -i ${inStr} -c copy -movflags +faststart ${outStr}`;
-        await execAsync(cmdCopy, { maxBuffer: 1024 * 1024 * 50 });
-        if (fs.existsSync(tmpFixed) && fs.statSync(tmpFixed).size > 0) {
-            fs.copyFileSync(tmpFixed, filePath);
-            console.log(`[DanieDownload]  Faststart MP4 remux applied to: ${filePath}`);
-            return true;
+        const cmdCopy = `${binStr} -y -i ${inStr} -map 0 -c copy -movflags +faststart ${outStr}`;
+        await execAsync(cmdCopy, { maxBuffer: 1024 * 1024 * 50, timeout: 180000 });
+        if (fs.existsSync(tmpFixed)) {
+            const newSize = fs.statSync(tmpFixed).size;
+            if (newSize >= origSize * 0.90) {
+                fs.renameSync(tmpFixed, filePath);
+                console.log(`[DanieDownload] ✅ Faststart MP4 remux applied (${(newSize / 1048576).toFixed(1)} MB): ${filePath}`);
+                return true;
+            }
+            console.warn(`[DanieDownload] Faststart remux output too small (${newSize}/${origSize}), keeping original.`);
         }
     } catch (copyErr) {
-        console.warn(`[DanieDownload] Fast copy remux failed for ${filePath} (${copyErr.message}). Re-encoding to H.264/AAC for WhatsApp compatibility...`);
+        console.warn(`[DanieDownload] Fast copy remux failed for ${filePath} (${copyErr.message}).`);
     } finally {
         try { if (fs.existsSync(tmpFixed)) fs.unlinkSync(tmpFixed); } catch (_) {}
     }
 
-    // 2. Second attempt: Re-encode video to H.264 (yuv420p) and audio to AAC for 100% WhatsApp video playback support
+    // 2. Fallback: copy primary video/audio streams only if extra track blocked MP4 muxing
     try {
-        const cmdEncode = `${binStr} -y -i ${inStr} -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart ${outStr}`;
-        await execAsync(cmdEncode, { maxBuffer: 1024 * 1024 * 50 });
-        if (fs.existsSync(tmpFixed) && fs.statSync(tmpFixed).size > 0) {
-            fs.copyFileSync(tmpFixed, filePath);
-            console.log(`[DanieDownload]  WhatsApp H.264/AAC video re-encode applied to: ${filePath}`);
-            return true;
+        const cmdCopySimple = `${binStr} -y -i ${inStr} -c copy -movflags +faststart ${outStr}`;
+        await execAsync(cmdCopySimple, { maxBuffer: 1024 * 1024 * 50, timeout: 180000 });
+        if (fs.existsSync(tmpFixed)) {
+            const newSize = fs.statSync(tmpFixed).size;
+            if (newSize >= origSize * 0.90) {
+                fs.renameSync(tmpFixed, filePath);
+                console.log(`[DanieDownload] ✅ Faststart MP4 remux (video+audio) applied: ${filePath}`);
+                return true;
+            }
         }
-    } catch (encodeErr) {
-        console.error(`[DanieDownload] R FFmpeg video re-encode failed for ${filePath}:`, encodeErr.message);
+    } catch (simpleErr) {
+        console.warn(`[DanieDownload] Simple faststart remux failed for ${filePath} (${simpleErr.message}).`);
     } finally {
         try { if (fs.existsSync(tmpFixed)) fs.unlinkSync(tmpFixed); } catch (_) {}
+    }
+
+    // 3. Re-encode fallback ONLY for small clips (< 100 MB, e.g. trailers)
+    if (origSize < 100 * 1024 * 1024) {
+        try {
+            const cmdEncode = `${binStr} -y -i ${inStr} -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart ${outStr}`;
+            await execAsync(cmdEncode, { maxBuffer: 1024 * 1024 * 50, timeout: 180000 });
+            if (fs.existsSync(tmpFixed) && fs.statSync(tmpFixed).size > 0) {
+                fs.renameSync(tmpFixed, filePath);
+                console.log(`[DanieDownload] ✅ WhatsApp H.264/AAC video re-encode applied to: ${filePath}`);
+                return true;
+            }
+        } catch (encodeErr) {
+            console.error(`[DanieDownload] ❌ FFmpeg video re-encode failed for ${filePath}:`, encodeErr.message);
+        } finally {
+            try { if (fs.existsSync(tmpFixed)) fs.unlinkSync(tmpFixed); } catch (_) {}
+        }
     }
 
     return false;
@@ -791,17 +857,21 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
     const parsedUrl = new URL(url);
     const httpModule = parsedUrl.protocol === 'https:' ? https : http;
     const hostname = parsedUrl.hostname;
-    const isLargeFile = fileSize > 25 * 1024 * 1024;
+    const isLargeFile = fileSize >= 10 * 1024 * 1024;
     const uploadStart = Date.now();
+    const totalMB = (fileSize / (1024 * 1024)).toFixed(1);
 
     return new Promise((resolve, reject) => {
         let settled = false;
         let bytesReadFromDisk = 0;
         let streamFinished = false;
-        let prevFlushedBytes = 0;
+        let prevSentBytes = 0;
         let prevSampleTime = uploadStart;
+        let stallTicks = 0;
         let slowTicks = 0;
+        let lastLogTime = uploadStart;
         let monitorTimer = null;
+        let activeSocket = null;
         let req = null;
         let readStream = null;
 
@@ -829,6 +899,10 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
             abortSignal.addEventListener('abort', onAbort, { once: true });
         }
 
+        // Use a dedicated fresh TCP/TLS connection for large uploads (>=10 MB) to eliminate
+        // stale keep-alive socket hangs/resets on WhatsApp CDN edges.
+        const agent = isLargeFile ? false : (parsedUrl.protocol === 'https:' ? _waTurboUploadAgent : undefined);
+
         req = httpModule.request({
             hostname,
             port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
@@ -836,10 +910,10 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
             method: 'POST',
             headers: {
                 ...headers,
-                'Content-Length': fileSize
+                'Content-Length': String(fileSize)
             },
-            agent: parsedUrl.protocol === 'https:' ? _waTurboUploadAgent : undefined,
-            timeout: 45000 // 45s socket inactivity timeout while actively streaming
+            agent,
+            timeout: 60000 // 60s socket inactivity timeout while actively streaming
         }, (res) => {
             // Follow 3xx redirects cleanly
             if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -868,7 +942,7 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
                     settled = true;
                     return reject(new Error(`CDN HTTP ${res.statusCode || 'unknown'} on ${hostname}: ${body.slice(0, 200)}`));
                 }
-                if (!streamFinished || bytesReadFromDisk < fileSize) {
+                if (!streamFinished || bytesReadFromDisk !== fileSize) {
                     settled = true;
                     return reject(new Error(`Incomplete upload to ${hostname}: sent ${bytesReadFromDisk}/${fileSize} bytes`));
                 }
@@ -885,16 +959,16 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
                 }
                 settled = true;
                 const elapsedSec = Math.max(0.1, (Date.now() - uploadStart) / 1000);
-                const mb = (fileSize / (1024 * 1024)).toFixed(2);
                 const mbps = (fileSize / (1024 * 1024) / elapsedSec).toFixed(2);
                 if (fileSize >= 1024 * 1024) {
-                    console.log(`[TurboUpload] 🚀 Uploaded ${mb} MB via ${hostname} in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)`);
+                    console.log(`[TurboUpload] 🚀 Uploaded ${totalMB} MB via ${hostname} in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)`);
                 }
                 resolve(parsed);
             });
         });
 
         req.on('socket', (socket) => {
+            activeSocket = socket;
             try {
                 socket.setNoDelay(true);
                 socket.setKeepAlive(true, 10000);
@@ -904,36 +978,58 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
         req.on('error', (err) => fail(err));
         req.on('timeout', () => fail(new Error(`Upload socket stalled on ${hostname} (inactivity timeout)`)));
 
-        // 4 MB read buffer (64x larger than Node's 64 KB default) for datacenter-speed streaming
+        // 4 MB read buffer saturates datacenter TCP pipelines on GitHub Actions
         readStream = fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
         readStream.on('data', (chunk) => {
             bytesReadFromDisk += chunk.length;
         });
         readStream.on('end', () => {
             streamFinished = true;
-            // Allow up to 120s for WhatsApp CDN to finalize & hash a 1-2 GB blob after last byte
-            try { req.setTimeout(120000); } catch (_) {}
+            // Allow up to 180s for WhatsApp CDN to finalize & hash a 1-2 GB blob after last byte
+            try { req.setTimeout(180000); } catch (_) {}
         });
         readStream.on('error', (err) => fail(err));
 
-        // Monitor throughput on large files: fail over immediately if a CDN host is severely throttled (<1 MB/s)
+        // Monitor TRUE network bytes written (socket.bytesWritten) for progress logging and dead-host failover.
+        // Only abort if genuinely stalled (< 64 KB/s for 30s) or severely throttled (< 0.30 MB/s avg after 60s).
         if (isLargeFile) {
             monitorTimer = setInterval(() => {
                 if (settled || streamFinished) return;
                 const now = Date.now();
-                const elapsedSec = (now - uploadStart) / 1000;
-                const flushedBytes = Math.max(0, bytesReadFromDisk - (req.writableLength || 0));
+                const elapsedSec = Math.max(0.1, (now - uploadStart) / 1000);
                 const intervalSec = Math.max(0.1, (now - prevSampleTime) / 1000);
-                const recentMBs = (flushedBytes - prevFlushedBytes) / (1024 * 1024) / intervalSec;
-                const avgMBs = flushedBytes / (1024 * 1024) / Math.max(0.1, elapsedSec);
+                const netBytes = (activeSocket && typeof activeSocket.bytesWritten === 'number')
+                    ? activeSocket.bytesWritten
+                    : Math.max(0, bytesReadFromDisk - (req.writableLength || 0));
+                const recentMBs = Math.max(0, netBytes - prevSentBytes) / (1024 * 1024) / intervalSec;
+                const avgMBs = netBytes / (1024 * 1024) / elapsedSec;
 
-                prevFlushedBytes = flushedBytes;
+                prevSentBytes = netBytes;
                 prevSampleTime = now;
 
-                if (hasFallbackHost && elapsedSec >= 20 && avgMBs < 1.0 && recentMBs < 1.0) {
+                if (now - lastLogTime >= 15000) {
+                    lastLogTime = now;
+                    const sentMB = Math.min(fileSize, netBytes) / (1024 * 1024);
+                    const pct = Math.min(100, (netBytes / Math.max(1, fileSize)) * 100).toFixed(1);
+                    console.log(`[TurboUpload] ⬆️ ${hostname}: ${sentMB.toFixed(1)}/${totalMB} MB (${pct}%) | ${recentMBs.toFixed(2)} MB/s (avg ${avgMBs.toFixed(2)} MB/s)`);
+                }
+
+                // Detect completely stalled/frozen socket (< 64 KB/s for 30s)
+                if (elapsedSec >= 15 && recentMBs < 0.064) {
+                    stallTicks++;
+                    if (stallTicks >= 6) {
+                        fail(new Error(`CDN host ${hostname} stalled (${recentMBs.toFixed(2)} MB/s for 30s) — failing over`));
+                        return;
+                    }
+                } else {
+                    stallTicks = 0;
+                }
+
+                // Only fail over on slow (non-stalled) speeds if another host exists and avg stays < 0.30 MB/s past 60s
+                if (hasFallbackHost && elapsedSec >= 60 && avgMBs < 0.30 && recentMBs < 0.30) {
                     slowTicks++;
-                    if (slowTicks >= 2) {
-                        fail(new Error(`CDN host ${hostname} throttled (${recentMBs.toFixed(2)} MB/s avg ${avgMBs.toFixed(2)} MB/s) — failing over to faster host`));
+                    if (slowTicks >= 4) {
+                        fail(new Error(`CDN host ${hostname} severely throttled (${recentMBs.toFixed(2)} MB/s, avg ${avgMBs.toFixed(2)} MB/s) — failing over`));
                     }
                 } else {
                     slowTicks = 0;
@@ -947,9 +1043,10 @@ function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFall
 
 /**
  * Creates a custom Baileys WAMediaUploadFunction backed by our Turbo HTTPS uploader.
- * - Forces a fresh media_conn token before large uploads (>50 MB) so auth never expires mid-upload.
+ * - Wraps refreshMediaConn() in a 25s timeout so a half-dead socket never hangs for 15 minutes.
+ * - Forces a fresh media_conn token before large uploads (>=50 MB) so auth never expires mid-upload.
  * - Respects each CDN host's maxContentLengthBytes limit.
- * - Fails over immediately from stalled or throttled (<1 MB/s) CDN hosts to fast datacenter hosts.
+ * - Fails over cleanly from stalled/dead CDN hosts to healthy datacenter hosts.
  */
 function createTurboWhatsAppUploader(activeConn, abortSignal = null) {
     if (!activeConn || typeof activeConn.refreshMediaConn !== 'function') {
@@ -968,25 +1065,46 @@ function createTurboWhatsAppUploader(activeConn, abortSignal = null) {
         };
 
         let lastErr = null;
-        // Up to 2 mediaConn rounds: round 1 uses fresh token for >50MB, round 2 forces brand-new token & host list
+        // Up to 2 mediaConn rounds: round 1 uses fresh token for >=50MB, round 2 forces brand-new token & host list
         for (let connRound = 1; connRound <= 2; connRound++) {
             if (abortSignal && abortSignal.aborted) {
                 throw new Error('Aborted');
             }
             const forceRefresh = connRound > 1 || fileSize >= 50 * 1024 * 1024;
-            let uploadInfo = await activeConn.refreshMediaConn(forceRefresh);
+            let uploadInfo = null;
+            try {
+                uploadInfo = await withTimeoutAndAbort(activeConn.refreshMediaConn(forceRefresh), 25000, 'refreshMediaConn', abortSignal);
+            } catch (mcErr) {
+                if (mcErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) throw new Error('Aborted');
+                console.warn(`[TurboUpload] ⚠️ refreshMediaConn(${forceRefresh}) failed: ${mcErr.message}. Trying forced refresh...`);
+                if (!forceRefresh) {
+                    uploadInfo = await withTimeoutAndAbort(activeConn.refreshMediaConn(true), 25000, 'refreshMediaConn(force)', abortSignal);
+                } else {
+                    lastErr = mcErr;
+                    continue;
+                }
+            }
 
             // Also force refresh if existing media_conn TTL is >50% spent
             if (!forceRefresh && uploadInfo && uploadInfo.ttl && uploadInfo.fetchDate) {
                 const ageMs = Date.now() - new Date(uploadInfo.fetchDate).getTime();
                 if (ageMs > (uploadInfo.ttl * 1000) * 0.5) {
-                    uploadInfo = await activeConn.refreshMediaConn(true);
+                    try {
+                        uploadInfo = await withTimeoutAndAbort(activeConn.refreshMediaConn(true), 25000, 'refreshMediaConn(ttl)', abortSignal);
+                    } catch (_) {}
                 }
             }
 
             const rawHosts = (uploadInfo && Array.isArray(uploadInfo.hosts)) ? uploadInfo.hosts : [];
-            // Filter hosts that support this fileSize (respecting maxContentLengthBytes)
-            const eligibleHosts = rawHosts.filter(h => !h.maxContentLengthBytes || h.maxContentLengthBytes >= fileSize);
+            if (rawHosts.length === 0) {
+                lastErr = new Error('WhatsApp returned no media upload hosts');
+                continue;
+            }
+            // Filter hosts that support this fileSize (respecting valid maxContentLengthBytes)
+            const eligibleHosts = rawHosts.filter(h => {
+                const maxB = Number(h.maxContentLengthBytes);
+                return !maxB || isNaN(maxB) || maxB >= fileSize;
+            });
             const hostsToTry = eligibleHosts.length > 0 ? eligibleHosts : rawHosts;
 
             for (let hi = 0; hi < hostsToTry.length; hi++) {
@@ -1048,7 +1166,17 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
     let activeConn = await waitForConnectionReady(conn, 65000, abortSignal);
 
     const isHeavyMedia = !!(filePayload && (filePayload.document || filePayload.video || filePayload.audio));
-    const uploadTimeoutMs = isHeavyMedia ? 15 * 60 * 1000 : 120 * 1000;
+    let payloadFileMB = 0;
+    try {
+        const mediaObj = filePayload && (filePayload.document || filePayload.video || filePayload.audio);
+        if (mediaObj && mediaObj.url && fs.existsSync(mediaObj.url)) {
+            payloadFileMB = fs.statSync(mediaObj.url).size / (1024 * 1024);
+        }
+    } catch (_) {}
+    // Scale timeout dynamically with file size (5 min floor, 30 min cap for ~2 GB files)
+    const uploadTimeoutMs = isHeavyMedia
+        ? Math.max(5 * 60 * 1000, Math.min(30 * 60 * 1000, Math.ceil(payloadFileMB * 2000) + 180000))
+        : 120 * 1000;
 
     // Per-send mediaCache: if CDN upload succeeds and only relayMessage fails on a 50-min WS drop,
     // the retry on the reconnected socket delivers instantly (0.2s) without re-uploading 1-2 GB!
@@ -1062,7 +1190,7 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
         const opts = sendOptions.quoted ? { quoted: sendOptions.quoted } : {};
         if (isHeavyMedia) {
             opts.mediaCache = uploadMediaCache;
-            opts.mediaUploadTimeoutMs = 120000;
+            opts.mediaUploadTimeoutMs = uploadTimeoutMs;
             const turboUpload = createTurboWhatsAppUploader(sockConn, abortSignal);
             if (turboUpload) {
                 opts.upload = turboUpload;
@@ -1108,18 +1236,8 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
                 // Connection dropped during primer — wait for reconnect and let main upload loop proceed
                 await waitForConnectionReady(conn, 65000, abortSignal);
             } else {
-                // Non-connection primer failure — fall back to sender's own chat
-                const senderFallback = cleanJid(sendOptions.senderJid || '');
-                if (senderFallback && senderFallback !== primaryJid) {
-                    console.log(`[DanieWatch] Primer failed. Falling back to sender chat: ${senderFallback}`);
-                    try {
-                        const fbConn = getLiveConn(conn);
-                        const fbMsg = await withTimeoutAndAbort(fbConn.sendMessage(senderFallback, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {}), uploadTimeoutMs, 'Fallback upload', abortSignal);
-                        return fbMsg;
-                    } catch (fbErr) {
-                        console.error(`[DanieWatch] Fallback to sender also failed:`, fbErr.message);
-                    }
-                }
+                // NEVER silently dump media meant for a configured target into personal notes / You chat!
+                console.warn(`[DanieWatch] Non-connection primer failure for ${primaryJid} — continuing main upload attempts to configured target (no You-chat fallback).`);
             }
         }
     }
@@ -1183,34 +1301,9 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
         }
     }
 
-    // --- FIX 3: Fallback using senderJid (not LID-based 'from') on LIVE socket ---
+    // --- FIX 3: NEVER silently send media meant for a configured group/number into personal notes / You chat ---
     if (!sentMsg || !sentMsg.key) {
-        const fallbackJid = cleanJid(sendOptions.senderJid || sendOptions.from || '');
-        if (fallbackJid && fallbackJid !== primaryJid) {
-            console.log(`[DanieWatch] All upload attempts failed. Falling back to sender chat: ${fallbackJid}`);
-            try {
-                const fbConn = await waitForConnectionReady(conn, 30000, abortSignal);
-                if (fbConn) {
-                    sentMsg = await withTimeoutAndAbort(
-                        fbConn.sendMessage(fallbackJid, filePayload, buildSendOpts(fbConn)),
-                        uploadTimeoutMs,
-                        'Fallback upload',
-                        abortSignal
-                    );
-                    if (sentMsg && sentMsg.key) {
-                        console.log(`[DanieWatch] Fallback upload succeeded to ${fallbackJid}`);
-                    }
-                }
-            } catch (fbErr) {
-                if (fbErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
-                    throw new Error('Aborted');
-                }
-                console.error(`[DanieWatch] Fallback upload to ${fallbackJid} also failed:`, fbErr.message);
-            }
-        }
-        if (!sentMsg || !sentMsg.key) {
-            throw new Error(`Failed to upload file to ${primaryJid} after ${maxUploadAttempts} attempts`);
-        }
+        throw new Error(`Failed to upload file to configured target ${primaryJid} after ${maxUploadAttempts} attempts`);
     }
 
     // Forward to additional targets using LIVE socket
@@ -1267,12 +1360,34 @@ function loadSettings() {
     return { mode: 'private', targets: [], groupJid: '', groupName: '', privateJid: '', privateName: '' };
 }
 
+let _configSyncTimer = null;
+function scheduleSupabaseConfigSync(partialConfig) {
+    if (_configSyncTimer) clearTimeout(_configSyncTimer);
+    _configSyncTimer = setTimeout(async () => {
+        _configSyncTimer = null;
+        try {
+            const { saveBotConfigToSupabase } = require('../Utils/supabaseSession');
+            const payload = { ...partialConfig };
+            if (typeof globalTaskQueue !== 'undefined' && globalTaskQueue && typeof globalTaskQueue.getPersistableState === 'function') {
+                payload.queue_history = globalTaskQueue.getPersistableState();
+            }
+            if (fs.existsSync(SETTINGS_PATH)) {
+                try { payload.download_settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')); } catch (_) {}
+            }
+            await saveBotConfigToSupabase(payload);
+        } catch (err) {
+            console.warn('[DanieDownload] Non-fatal Supabase config sync failed:', err.message);
+        }
+    }, 800);
+}
+
 function saveSettings(settings) {
     try {
         const dir = path.dirname(SETTINGS_PATH);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf-8');
         console.log('[DanieDownload] Settings saved:', settings);
+        scheduleSupabaseConfigSync({ download_settings: settings });
     } catch (err) {
         console.error('[DanieDownload] Failed to save settings:', err.message);
     }
@@ -1341,7 +1456,7 @@ function sanitizeFinalMediaFileName(name, fileExt = '') {
     return clean.slice(0, 140) || 'Media';
 }
 
-async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null) {
+async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null, expectedTotalBytes = 0) {
     if (!isAria2cAvailable()) return false;
     if (abortSignal && abortSignal.aborted) {
         throw new Error('Aborted');
@@ -1355,17 +1470,20 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     const args = [
         '--max-connection-per-server=16',
         '--split=16',
-        '--min-split-size=4M',
+        '--min-split-size=1M',
         '--file-allocation=none',
-        '--max-tries=5',
-        '--retry-wait=3',
-        '--connect-timeout=20',
-        '--timeout=60',
+        '--stream-piece-selector=geom',
+        '--disable-ipv6=true',
+        '--max-tries=8',
+        '--retry-wait=2',
+        '--connect-timeout=15',
+        '--timeout=45',
+        '--lowest-speed-limit=32K',
         '--allow-overwrite=true',
         '--auto-file-renaming=false',
         '--continue=true',
-        '--summary-interval=0',
-        '--console-log-level=warn',
+        '--summary-interval=10',
+        '--console-log-level=notice',
         '--check-certificate=false',
         '-d', dir,
         '-o', outName
@@ -1382,15 +1500,40 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     return new Promise((resolve, reject) => {
         let settled = false;
         let stderrBuf = '';
-        const proc = spawn('aria2c', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        let lastActivityTime = Date.now();
+        let lastKnownSize = 0;
+        let watchdog = null;
+        const proc = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+        const cleanupWatchdog = () => {
+            if (watchdog) {
+                clearInterval(watchdog);
+                watchdog = null;
+            }
+        };
 
         const cleanupControl = () => {
             try { if (fs.existsSync(ariaControlFile)) fs.unlinkSync(ariaControlFile); } catch (_) {}
         };
 
+        const killAndFallback = (reason) => {
+            if (settled) return;
+            settled = true;
+            cleanupWatchdog();
+            if (abortSignal) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+            console.warn(`[DanieDownload] aria2c aborted (${reason}). Falling back to axios resume downloader...`);
+            try { proc.kill('SIGKILL'); } catch (_) {}
+            cleanupControl();
+            try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+            resolve(false);
+        };
+
         const onAbort = () => {
             if (settled) return;
             settled = true;
+            cleanupWatchdog();
             try { proc.kill('SIGKILL'); } catch (_) {}
             cleanupControl();
             try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
@@ -1404,6 +1547,39 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
             abortSignal.addEventListener('abort', onAbort, { once: true });
         }
 
+        // Watchdog: kill aria2c if disk file stops growing and no output arrives for 90s
+        watchdog = setInterval(() => {
+            if (settled) return;
+            try {
+                if (fs.existsSync(tempFilePath)) {
+                    const sz = fs.statSync(tempFilePath).size;
+                    if (sz > lastKnownSize) {
+                        lastKnownSize = sz;
+                        lastActivityTime = Date.now();
+                    }
+                }
+            } catch (_) {}
+            if (Date.now() - lastActivityTime > 90000) {
+                killAndFallback('no progress for 90s');
+            }
+        }, 10000);
+
+        if (proc.stdout) {
+            let stdoutCarry = '';
+            proc.stdout.on('data', (d) => {
+                stdoutCarry += d.toString('utf8');
+                const lines = stdoutCarry.split(/\r?\n/);
+                stdoutCarry = lines.pop() || '';
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (/DL:|MiB\/|KiB\/|GiB\/|\[#|\d+%/.test(trimmed)) {
+                        lastActivityTime = Date.now();
+                        console.log(`[aria2c] ${trimmed.slice(0, 140)}`);
+                    }
+                }
+            });
+        }
+
         if (proc.stderr) {
             proc.stderr.on('data', (d) => {
                 if (stderrBuf.length < 1000) stderrBuf += d.toString('utf8');
@@ -1413,6 +1589,7 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
         proc.on('error', (err) => {
             if (settled) return;
             settled = true;
+            cleanupWatchdog();
             if (abortSignal) {
                 try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
             }
@@ -1424,12 +1601,14 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
         proc.on('close', (code) => {
             if (settled) return;
             settled = true;
+            cleanupWatchdog();
             if (abortSignal) {
                 try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
             }
+            const controlStillExists = fs.existsSync(ariaControlFile);
             cleanupControl();
 
-            if (code !== 0 || !fs.existsSync(tempFilePath)) {
+            if (code !== 0 || controlStillExists || !fs.existsSync(tempFilePath)) {
                 console.warn(`[DanieDownload] aria2c exited with code ${code} (${stderrBuf.trim().slice(0, 180)}). Falling back to axios resume downloader...`);
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
                 return resolve(false);
@@ -1438,6 +1617,13 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
             const fileSize = fs.statSync(tempFilePath).size;
             if (fileSize < 5000) {
                 console.warn(`[DanieDownload] aria2c downloaded too small file (${fileSize} bytes). Falling back to axios...`);
+                try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                return resolve(false);
+            }
+
+            // Strict size integrity verification against probe Content-Range / Content-Length
+            if (expectedTotalBytes > 0 && fileSize !== expectedTotalBytes) {
+                console.warn(`[DanieDownload] aria2c size mismatch (${fileSize}/${expectedTotalBytes} bytes). Discarding incomplete file and falling back to axios...`);
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
                 return resolve(false);
             }
@@ -1461,7 +1647,7 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
             const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
             const mb = (fileSize / (1024 * 1024)).toFixed(2);
             const mbps = (fileSize / (1024 * 1024) / elapsedSec).toFixed(2);
-            console.log(`[DanieDownload] ⚡ aria2c download completed: ${mb} MB in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)`);
+            console.log(`[DanieDownload] ⚡ aria2c download completed: ${mb} MB in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)${expectedTotalBytes > 0 ? ' (100% size verified)' : ''}`);
             resolve(true);
         });
     });
@@ -1487,12 +1673,7 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
 
     // Pre-signed S3/R2/cloud storage URLs reject browser-impersonation headers (Sec-Fetch-*, Origin, etc.)
     // Strip them to avoid HTTP 400 errors from Cloudflare R2, AWS S3, Backblaze B2, etc.
-    const isPresignedCloud = /X-Amz-Signature=/i.test(url) ||
-                             /cloudflarestorage\.com/i.test(parsedUrl.hostname) ||
-                             /\.r2\.dev/i.test(parsedUrl.hostname) ||
-                             /s3[\.\-].*amazonaws\.com/i.test(parsedUrl.hostname) ||
-                             /storage\.googleapis\.com/i.test(parsedUrl.hostname) ||
-                             /\.backblazeb2\.com/i.test(parsedUrl.hostname);
+    const isPresignedCloud = isPresignedCloudUrl(url);
     if (isPresignedCloud) {
         delete headers['Sec-Ch-Ua'];
         delete headers['Sec-Ch-Ua-Mobile'];
@@ -1507,8 +1688,52 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
         console.log('[DanieDownload] Pre-signed cloud URL detected — stripped browser-specific headers to avoid 400 errors.');
     }
 
-    if (parsedUrl.hostname.includes('pixeldrain.com') && process.env.PIXELDRAIN_API_KEY) {
+    if (parsedUrl.hostname.includes('pixeldrain') && process.env.PIXELDRAIN_API_KEY) {
         headers['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
+    }
+
+    // Quick Range 0-0 probe to learn exact expectedTotalBytes, Content-Disposition & Content-Type
+    // Uses responseType: 'stream' + immediate destroy() so servers ignoring Range never buffer GBs in RAM!
+    // (Also works on Cloudflare R2 presigned URLs where HEAD returns 403!)
+    let expectedTotalBytes = 0;
+    const probeHeaders = {};
+    try {
+        const probeAc = new AbortController();
+        const probeTimer = setTimeout(() => probeAc.abort(), 10000);
+        try {
+            const pRes = await axios.get(url, {
+                headers: { ...headers, 'Range': 'bytes=0-0' },
+                responseType: 'stream',
+                httpsAgent: browserHttpsAgent,
+                signal: probeAc.signal,
+                timeout: 10000,
+                maxRedirects: 10,
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+            if (pRes.headers) {
+                if (pRes.headers['content-disposition']) probeHeaders['content-disposition'] = pRes.headers['content-disposition'];
+                if (pRes.headers['content-type']) probeHeaders['content-type'] = pRes.headers['content-type'];
+                const cr = pRes.headers['content-range'];
+                if (pRes.status === 206 && cr) {
+                    const rm = String(cr).match(/\/(\d+)\s*$/);
+                    if (rm) expectedTotalBytes = parseInt(rm[1], 10) || 0;
+                } else if (pRes.status === 200 && pRes.headers['content-length']) {
+                    expectedTotalBytes = parseInt(pRes.headers['content-length'], 10) || 0;
+                }
+            }
+            try { if (pRes.data && typeof pRes.data.destroy === 'function') pRes.data.destroy(); } catch (_) {}
+            try { probeAc.abort(); } catch (_) {}
+            if (expectedTotalBytes > 0) {
+                console.log(`[DanieDownload] Probe verified expected size: ${(expectedTotalBytes / 1048576).toFixed(2)} MB`);
+            }
+        } finally {
+            clearTimeout(probeTimer);
+        }
+    } catch (probeErr) {
+        const status = probeErr.response?.status;
+        if (status === 404 || status === 410) {
+            throw new Error(`File not found on host (HTTP ${status}). The file may have been deleted or the link has expired.`);
+        }
     }
 
     if (fs.existsSync(tempFilePath)) {
@@ -1517,9 +1742,9 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
 
     // Try 16-connection parallel aria2c downloader first on GitHub Actions / Linux for maximum datacenter speed
     try {
-        const ariaSuccess = await downloadWithAria2c(url, tempFilePath, headers, abortSignal);
+        const ariaSuccess = await downloadWithAria2c(url, tempFilePath, headers, abortSignal, expectedTotalBytes);
         if (ariaSuccess) {
-            return {};
+            return probeHeaders;
         }
     } catch (ariaErr) {
         if (ariaErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
@@ -1529,10 +1754,9 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
     }
 
     let downloadedBytes = 0;
-    let expectedTotalBytes = 0;
     let attempts = 0;
     const maxAttempts = 6;
-    const STALL_TIMEOUT_MS = 90000; // Abort & resume if no bytes arrive for 90s
+    const STALL_TIMEOUT_MS = 35000; // Abort & resume if no bytes arrive for 35s
 
     if (fs.existsSync(tempFilePath)) {
         try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
@@ -1544,10 +1768,20 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
         }
         attempts++;
         let writer = null;
+        const reqAc = new AbortController();
+        const onOuterAbort = () => reqAc.abort();
+        if (abortSignal) {
+            abortSignal.addEventListener('abort', onOuterAbort, { once: true });
+        }
         try {
             // Always sync downloadedBytes with actual bytes flushed on disk before resuming
             if (fs.existsSync(tempFilePath)) {
                 downloadedBytes = fs.statSync(tempFilePath).size;
+                if (expectedTotalBytes > 0 && downloadedBytes > expectedTotalBytes) {
+                    console.warn(`[DanieDownload] Disk file (${downloadedBytes}) > expected (${expectedTotalBytes}). Restarting clean.`);
+                    try { fs.unlinkSync(tempFilePath); } catch (_) {}
+                    downloadedBytes = 0;
+                }
             } else {
                 downloadedBytes = 0;
             }
@@ -1556,7 +1790,7 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
             if (downloadedBytes > 0) {
                 requestHeaders['Range'] = `bytes=${downloadedBytes}-`;
                 writer = fs.createWriteStream(tempFilePath, { flags: 'a', highWaterMark: 4 * 1024 * 1024 });
-                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Resuming download from byte ${downloadedBytes}`);
+                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Resuming download from ${(downloadedBytes / 1048576).toFixed(2)} MB`);
             } else {
                 writer = fs.createWriteStream(tempFilePath, { highWaterMark: 4 * 1024 * 1024 });
                 console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Starting download`);
@@ -1568,7 +1802,8 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 responseType: 'stream',
                 headers: requestHeaders,
                 httpsAgent: browserHttpsAgent,
-                timeout: 300000 // 5 minutes timeout per connection attempt
+                signal: reqAc.signal,
+                timeout: 30000 // 30s connection/header timeout; rolling watchdog handles active stream
             });
 
             const status = response.status;
@@ -1599,29 +1834,36 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
             response.data.pipe(writer);
 
             let streamError = null;
+            const dlStartMs = Date.now();
+            const dlStartBytes = downloadedBytes;
+            let prevSampleBytes = downloadedBytes;
+            let prevSampleMs = dlStartMs;
+            let lastLogMs = dlStartMs;
+            let slowTicks = 0;
+
             await new Promise((resolve, reject) => {
                 let settled = false;
                 let stallTimer = null;
-                const clearStallTimer = () => {
-                    if (stallTimer) {
-                        clearTimeout(stallTimer);
-                        stallTimer = null;
-                    }
+                let speedTimer = null;
+                const clearTimers = () => {
+                    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+                    if (speedTimer) { clearInterval(speedTimer); speedTimer = null; }
                 };
                 const failStream = (err) => {
                     if (settled) return;
                     settled = true;
-                    clearStallTimer();
+                    clearTimers();
                     if (abortSignal && onAbort) {
                         try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
                     }
                     streamError = err;
+                    try { reqAc.abort(); } catch (_) {}
                     try { response.data.destroy(); } catch (_) {}
                     try { writer.destroy(); } catch (_) {}
                     reject(err);
                 };
                 const resetStallTimer = () => {
-                    clearStallTimer();
+                    if (stallTimer) clearTimeout(stallTimer);
                     stallTimer = setTimeout(() => {
                         failStream(new Error(`Download stream stalled (no data for ${STALL_TIMEOUT_MS / 1000}s)`));
                     }, STALL_TIMEOUT_MS);
@@ -1630,10 +1872,41 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
 
                 resetStallTimer();
 
+                // Rolling throughput watchdog + progress logging (every 15s)
+                speedTimer = setInterval(() => {
+                    if (settled) return;
+                    const now = Date.now();
+                    const dtSec = Math.max(0.1, (now - prevSampleMs) / 1000);
+                    const totalSec = Math.max(0.1, (now - dlStartMs) / 1000);
+                    const recentMBs = Math.max(0, downloadedBytes - prevSampleBytes) / (1024 * 1024) / dtSec;
+                    const avgMBs = Math.max(0, downloadedBytes - dlStartBytes) / (1024 * 1024) / totalSec;
+                    prevSampleBytes = downloadedBytes;
+                    prevSampleMs = now;
+
+                    if (now - lastLogMs >= 15000) {
+                        lastLogMs = now;
+                        const dlMB = (downloadedBytes / 1048576).toFixed(1);
+                        const totStr = expectedTotalBytes > 0
+                            ? `/${(expectedTotalBytes / 1048576).toFixed(1)} MB (${((downloadedBytes / expectedTotalBytes) * 100).toFixed(1)}%)`
+                            : ' MB';
+                        console.log(`[DanieDownload] ⬇️ ${dlMB}${totStr} | ${recentMBs.toFixed(2)} MB/s (avg ${avgMBs.toFixed(2)} MB/s)`);
+                    }
+
+                    // Abort & resume if trickling below 30 KB/s for 30s straight
+                    if (totalSec >= 20 && recentMBs < 0.03) {
+                        slowTicks++;
+                        if (slowTicks >= 2) {
+                            failStream(new Error(`Download speed collapsed (${recentMBs.toFixed(3)} MB/s for 30s) — reconnecting`));
+                        }
+                    } else {
+                        slowTicks = 0;
+                    }
+                }, 15000);
+
                 writer.on('finish', () => {
                     if (settled) return;
                     settled = true;
-                    clearStallTimer();
+                    clearTimers();
                     if (abortSignal && onAbort) {
                         try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
                     }
@@ -1644,7 +1917,6 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 response.data.on('data', (chunk) => {
                     downloadedBytes += chunk.length;
                     resetStallTimer();
-                    // Check abort signal on every chunk to immediately stop download on cancel
                     if (abortSignal && abortSignal.aborted) {
                         failStream(new Error('Aborted'));
                     }
@@ -1667,6 +1939,11 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                     console.warn(`[DanieDownload] ⚠️ Incomplete/truncated download detected: ${actualDiskBytes}/${expectedTotalBytes} bytes (${pct}%). Resuming remaining bytes...`);
                     throw new Error(`Incomplete download (${actualDiskBytes}/${expectedTotalBytes} bytes, ${pct}%)`);
                 }
+                if (expectedTotalBytes > 0 && actualDiskBytes > expectedTotalBytes) {
+                    console.warn(`[DanieDownload] ⚠️ Oversized/corrupted download detected: ${actualDiskBytes}/${expectedTotalBytes} bytes. Restarting clean...`);
+                    try { fs.unlinkSync(tempFilePath); } catch (_) {}
+                    throw new Error(`Oversized download (${actualDiskBytes}/${expectedTotalBytes} bytes)`);
+                }
 
                 console.log(`[DanieDownload] Download completed. Total bytes: ${actualDiskBytes}${expectedTotalBytes > 0 ? ' (100% verified)' : ''}`);
                 // Reject suspiciously small files (likely HTML error pages, not video/audio)
@@ -1677,8 +1954,8 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 // Inspect content to verify it is not an HTML error page or Cloudflare challenge
                 if (fs.existsSync(tempFilePath)) {
                     const fileSize = fs.statSync(tempFilePath).size;
-                    const resContentType = (response.headers && response.headers['content-type']) || '';
-                    if (fileSize < 1000000 || resContentType.includes('text/html')) { // Check files under 1MB or text/html responses
+                    const resContentType = (response.headers && response.headers['content-type']) || probeHeaders['content-type'] || '';
+                    if (fileSize < 1000000 || resContentType.includes('text/html')) {
                         try {
                             const fd = fs.openSync(tempFilePath, 'r');
                             const sampleBuf = Buffer.alloc(Math.min(fileSize, 2048));
@@ -1694,12 +1971,12 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                         }
                     }
                 }
-                return response.headers; // success!
+                return { ...probeHeaders, ...(response.headers || {}) }; // success!
             }
         } catch (err) {
-            if (err.message === 'Aborted') {
+            if (err.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
                 if (writer) writer.destroy();
-                throw err;
+                throw new Error('Aborted');
             }
             if (writer) writer.destroy();
 
@@ -1715,9 +1992,13 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
             if (attempts >= maxAttempts) {
                 throw new Error(`Download failed after ${maxAttempts} attempts. Error: ${err.message}`);
             }
-            
+
             // Progressive abortable backoff before retry
             await sleepAbortable(Math.min(attempts * 3000, 12000), abortSignal);
+        } finally {
+            if (abortSignal) {
+                try { abortSignal.removeEventListener('abort', onOuterAbort); } catch (_) {}
+            }
         }
     }
 }
@@ -1742,8 +2023,13 @@ function isLandingUrl(url) {
     if (!url) return false;
     const lower = url.toLowerCase();
     return lower.includes('vcloud') || 
+           lower.includes('hubcloud') ||
            lower.includes('hubdrive') ||
            lower.includes('hubcdn') ||
+           lower.includes('gpdl') ||
+           lower.includes('gamerxyt') ||
+           lower.includes('carnewz') ||
+           lower.includes('cryptoinsights') ||
            lower.includes('gadgetsweb') ||
            lower.includes('katdrive') ||
            lower.includes('kmhd') ||
@@ -1831,26 +2117,149 @@ const HDHUB4U_DOMAIN = process.env.HDHUB4U_DOMAIN || 'https://new3.hdhub4u.cl';
 const pendingDomainSelection = {};
 
 // =========================================================================
-//  TASK QUEUE MANAGER  Sequential FIFO execution for .p, .d, and searches
+//  TASK QUEUE MANAGER — 24h persistent queue with PERMANENT fixed #numbers
+//  Sequential FIFO execution for .p, .d, and searches
 // =========================================================================
+const QUEUE_HISTORY_PATH = path.join(__dirname, '..', '..', 'session', 'queue_history.json');
+const QUEUE_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function shortenQueueTitle(raw, maxLen = 46) {
+    let s = String(raw || 'Media File')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\*/g, '')
+        .replace(/^[📥🎬🔀📋🔍⚡\s]+/, '')
+        .replace(/^Post:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!s) s = 'Media File';
+    if (s.length > maxLen) s = s.slice(0, maxLen - 1).trim() + '…';
+    return s;
+}
+
 class TaskQueueManager {
     constructor() {
         this.queue = [];
         this.activeTask = null;
         this.isProcessing = false;
-        this._cancelGeneration = 0;  // Incremented on every cancelAll() to guard against race conditions
+        this._cancelGeneration = 0;
+        this.nextSeqNum = 1;
+        this.history = [];
+        this._loadHistory();
+    }
+
+    _loadHistory() {
+        try {
+            if (fs.existsSync(QUEUE_HISTORY_PATH)) {
+                const parsed = JSON.parse(fs.readFileSync(QUEUE_HISTORY_PATH, 'utf-8'));
+                if (parsed && Array.isArray(parsed.items)) {
+                    const cutoff = Date.now() - QUEUE_RETENTION_MS;
+                    this.history = parsed.items.filter(it => it && typeof it.seqNum === 'number' && (it.finishedAt || it.addedAt || 0) >= cutoff);
+                    for (const it of this.history) {
+                        if (it.status === 'sending' || it.status === 'pending') {
+                            it.status = 'cancelled';
+                            it.note = it.note || 'Bot restarted';
+                            it.finishedAt = it.finishedAt || Date.now();
+                        }
+                    }
+                    const maxSeen = this.history.reduce((m, it) => Math.max(m, it.seqNum || 0), 0);
+                    this.nextSeqNum = Math.max(Number(parsed.nextSeqNum) || 1, maxSeen + 1);
+                    if (this.history.length === 0) {
+                        this.nextSeqNum = 1;
+                    }
+                }
+            }
+        } catch (err) {
+            console.warn('[QueueManager] Failed loading queue history:', err.message);
+        }
+    }
+
+    _pruneHistory() {
+        const cutoff = Date.now() - QUEUE_RETENTION_MS;
+        this.history = this.history.filter(it => {
+            if (!it) return false;
+            if (it.status === 'sending' || it.status === 'pending') return true;
+            return (it.finishedAt || it.addedAt || 0) >= cutoff;
+        });
+        if (this.history.length === 0 && !this.activeTask && this.queue.length === 0) {
+            this.nextSeqNum = 1;
+        }
+    }
+
+    getPersistableState() {
+        this._pruneHistory();
+        return {
+            nextSeqNum: this.nextSeqNum,
+            items: this.history.slice(-100)
+        };
+    }
+
+    _persistHistory() {
+        try {
+            const dir = path.dirname(QUEUE_HISTORY_PATH);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const state = this.getPersistableState();
+            fs.writeFileSync(QUEUE_HISTORY_PATH, JSON.stringify(state, null, 2), 'utf-8');
+            scheduleSupabaseConfigSync({ queue_history: state });
+        } catch (_) {}
+    }
+
+    _findHistoryBySeq(seqNum) {
+        return this.history.find(it => it && it.seqNum === seqNum) || null;
+    }
+
+    updateTitle(seqNum, newTitle) {
+        if (!seqNum || !newTitle) return;
+        const clean = shortenQueueTitle(newTitle);
+        if (!clean || /^Media File$/i.test(clean)) return;
+        const entry = this._findHistoryBySeq(seqNum);
+        if (entry) entry.title = clean;
+        if (this.activeTask && this.activeTask.seqNum === seqNum) {
+            this.activeTask.shortTitle = clean;
+        }
+        this._persistHistory();
+    }
+
+    updateProgress(seqNum, progressText) {
+        if (!seqNum) return;
+        const entry = this._findHistoryBySeq(seqNum);
+        if (entry) entry.progress = String(progressText || '').slice(0, 24);
     }
 
     add(task) {
-        task.id = Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        task.addedAt = Date.now();
+        this._pruneHistory();
+        const now = Date.now();
+        task.id = now + '_' + Math.random().toString(36).substring(2, 7);
+        task.addedAt = now;
+        task.seqNum = this.nextSeqNum++;
+        task.shortTitle = shortenQueueTitle(task.shortTitle || task.description);
+
+        this.history.push({
+            seqNum: task.seqNum,
+            id: task.id,
+            type: task.type || 'task',
+            title: task.shortTitle,
+            fileCount: task.fileCount || 1,
+            targetName: task.targetGroupName || '',
+            status: 'pending',
+            progress: '',
+            note: '',
+            addedAt: now,
+            startedAt: null,
+            finishedAt: null
+        });
 
         if (task.isListQue) {
-            // Remove any existing pending listque task so only 1 remains at the tail end
+            for (const old of this.queue.filter(t => t.isListQue)) {
+                const he = this._findHistoryBySeq(old.seqNum);
+                if (he) {
+                    he.status = 'cancelled';
+                    he.note = 'Replaced';
+                    he.finishedAt = now;
+                }
+            }
             this.queue = this.queue.filter(t => !t.isListQue);
             this.queue.push(task);
         } else {
-            // Normal task (.p, .d, etc.): insert BEFORE any pending listque task so listque stays last
             const listQueIdx = this.queue.findIndex(t => t.isListQue);
             if (listQueIdx !== -1) {
                 this.queue.splice(listQueIdx, 0, task);
@@ -1859,8 +2268,9 @@ class TaskQueueManager {
             }
         }
 
-        console.log(`[QueueManager] Added task "${task.description}" (ID: ${task.id}). Pending count: ${this.queue.length}`);
-        
+        this._persistHistory();
+        console.log(`[QueueManager] Added #${task.seqNum} "${task.shortTitle}" (ID: ${task.id}). Pending: ${this.queue.length}`);
+
         this.processNext();
         return task;
     }
@@ -1869,12 +2279,12 @@ class TaskQueueManager {
         if (this.isProcessing || this.queue.length === 0) return;
 
         this.isProcessing = true;
-        const myGeneration = this._cancelGeneration;  // Snapshot: if cancel happens mid-task, generation will differ
+        const myGeneration = this._cancelGeneration;
         const task = this.queue.shift();
         startSocketKeepAlive(getLiveConn(task?.conn));
-        
+
         const controller = new AbortController();
-        const ref = { filePath: null };
+        const ref = { filePath: null, seqNum: task.seqNum, skipped: false };
         this.activeTask = {
             ...task,
             controller,
@@ -1882,21 +2292,43 @@ class TaskQueueManager {
             startedAt: Date.now()
         };
 
-        console.log(`[QueueManager] Processing task: "${task.description}" (ID: ${task.id})`);
+        const histEntry = this._findHistoryBySeq(task.seqNum);
+        if (histEntry) {
+            histEntry.status = 'sending';
+            histEntry.startedAt = this.activeTask.startedAt;
+            histEntry.progress = '';
+            this._persistHistory();
+        }
+
+        console.log(`[QueueManager] Processing #${task.seqNum}: "${task.shortTitle}" (ID: ${task.id})`);
 
         try {
             await task.executeFn(controller.signal, ref);
-            console.log(`[QueueManager] Task completed successfully: "${task.description}"`);
+            if (histEntry) {
+                histEntry.status = 'done';
+                histEntry.progress = '';
+                histEntry.finishedAt = Date.now();
+            }
+            console.log(`[QueueManager] Task #${task.seqNum} completed: "${task.shortTitle}"`);
         } catch (err) {
+            if (histEntry) {
+                histEntry.finishedAt = Date.now();
+                histEntry.progress = '';
+                if (err.message === 'Aborted') {
+                    histEntry.status = ref.skipped ? 'skipped' : 'cancelled';
+                    histEntry.note = ref.skipped ? 'Skipped' : 'Cancelled';
+                } else {
+                    histEntry.status = 'failed';
+                    histEntry.note = String(err.message || 'Error').replace(/\s+/g, ' ').slice(0, 48);
+                }
+            }
             if (err.message === 'Aborted') {
-                console.log(`[QueueManager] Task aborted by user: "${task.description}"`);
+                console.log(`[QueueManager] Task #${task.seqNum} aborted (${ref.skipped ? 'skipped' : 'cancelled'}): "${task.shortTitle}"`);
             } else {
-                console.error(`[QueueManager] Task failed with error: "${task.description}" -> ${err.message}`);
+                console.error(`[QueueManager] Task #${task.seqNum} failed: "${task.shortTitle}" -> ${err.message}`);
             }
         } finally {
-            // Only clean up and continue if no cancel happened during this task's execution.
-            // If cancelAll() was called, it already reset state — we must NOT re-trigger processNext
-            // because that would pick up tasks from a new batch and overlap with new user commands.
+            this._persistHistory();
             if (this._cancelGeneration === myGeneration) {
                 this.activeTask = null;
                 this.isProcessing = false;
@@ -1905,42 +2337,57 @@ class TaskQueueManager {
                 }
                 setImmediate(() => this.processNext());
             } else {
-                console.log(`[QueueManager] Cancel detected during task execution (gen ${myGeneration} -> ${this._cancelGeneration}). Not continuing old chain.`);
+                console.log(`[QueueManager] Cancel detected (gen ${myGeneration} -> ${this._cancelGeneration}).`);
             }
         }
     }
 
     cancelAll(senderJid) {
-        // Increment generation so any in-flight processNext() knows it was cancelled
         this._cancelGeneration++;
+        const now = Date.now();
         const count = this.queue.length;
+        for (const t of this.queue) {
+            const he = this._findHistoryBySeq(t.seqNum);
+            if (he && he.status === 'pending') {
+                he.status = 'cancelled';
+                he.note = 'Cancelled';
+                he.finishedAt = now;
+            }
+        }
         this.queue = [];
 
         let activeAborted = false;
         if (this.activeTask) {
+            const he = this._findHistoryBySeq(this.activeTask.seqNum);
+            if (he) {
+                he.status = 'cancelled';
+                he.note = 'Cancelled';
+                he.finishedAt = now;
+            }
             try {
                 this.activeTask.controller.abort();
                 if (this.activeTask.ref && this.activeTask.ref.filePath) {
                     const fp = this.activeTask.ref.filePath;
                     if (fs.existsSync(fp)) {
-                        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+                        try { fs.unlinkSync(fp); } catch (_) {}
                     }
                 }
                 activeAborted = true;
             } catch (e) {}
             this.activeTask = null;
         }
-        // Reset processing state so new tasks can start fresh
         this.isProcessing = false;
         stopSocketKeepAlive();
+        this._persistHistory();
         return { count, activeAborted };
     }
 
     skipActive() {
         if (!this.activeTask) {
-            return { skipped: false, description: null, pendingCount: this.queue.length };
+            return { skipped: false, description: null, seqNum: null, pendingCount: this.queue.length };
         }
         const skippedTask = this.activeTask;
+        if (skippedTask.ref) skippedTask.ref.skipped = true;
         try {
             skippedTask.controller.abort();
             if (skippedTask.ref && skippedTask.ref.filePath) {
@@ -1952,159 +2399,226 @@ class TaskQueueManager {
         } catch (_) {}
         return {
             skipped: true,
-            description: skippedTask.description,
+            seqNum: skippedTask.seqNum,
+            description: skippedTask.shortTitle || skippedTask.description,
             pendingCount: this.queue.length
         };
     }
 
-    remove(index) {
-        const num = parseInt(index, 10);
-        if (isNaN(num) || num < 1 || num > this.queue.length) {
-            return null;
+    remove(seqInput) {
+        const num = parseInt(seqInput, 10);
+        if (isNaN(num) || num < 1) return { error: `Invalid queue number "${seqInput}". Check \`.que\`.` };
+
+        const idx = this.queue.findIndex(t => t.seqNum === num);
+        if (idx === -1) {
+            const hist = this._findHistoryBySeq(num);
+            if (hist) {
+                if (hist.status === 'sending') return { error: `*#${num}* is currently sending. Use \`.skip\`.` };
+                return { error: `*#${num}* is already *${hist.status}*.` };
+            }
+            return { error: `Queue item *#${num}* not found. Check \`.que\`.` };
         }
-        const removed = this.queue.splice(num - 1, 1)[0];
-        return removed;
+
+        const removed = this.queue.splice(idx, 1)[0];
+        const he = this._findHistoryBySeq(removed.seqNum);
+        if (he) {
+            he.status = 'cancelled';
+            he.note = 'Removed';
+            he.finishedAt = Date.now();
+        }
+        this._persistHistory();
+        return { item: removed };
     }
 
-    updateCommand(index, newCommandText, conn, mek, from, senderJid, reply) {
-        const num = parseInt(index, 10);
-        if (isNaN(num) || num < 1 || num > this.queue.length) {
-            return { error: `Invalid queue position ${index}. Total pending items in queue: ${this.queue.length}` };
+    async updateCommand(seqInput, newCommandText, conn, mek, from, senderJid, reply) {
+        const num = parseInt(seqInput, 10);
+        if (isNaN(num) || num < 1) {
+            return { error: `Invalid queue number "${seqInput}". Check \`.que\`.` };
+        }
+
+        const idx = this.queue.findIndex(t => t.seqNum === num);
+        if (idx === -1) {
+            const hist = this._findHistoryBySeq(num);
+            if (hist) return { error: `*#${num}* is already *${hist.status}* and cannot be edited.` };
+            return { error: `Queue item *#${num}* not found in pending queue.` };
         }
 
         const trimmed = (newCommandText || '').trim();
         let cmdPart = trimmed;
-        if (cmdPart.startsWith(PREFIX)) {
-            cmdPart = cmdPart.slice(PREFIX.length).trim();
-        }
+        if (cmdPart.startsWith(PREFIX)) cmdPart = cmdPart.slice(PREFIX.length).trim();
 
         const spaceIdx = cmdPart.indexOf(' ');
         const cmdName = spaceIdx !== -1 ? cmdPart.substring(0, spaceIdx).trim().toLowerCase() : cmdPart.toLowerCase();
         const cmdArgs = spaceIdx !== -1 ? cmdPart.substring(spaceIdx + 1).trim() : '';
+        const oldTask = this.queue[idx];
+        const histEntry = this._findHistoryBySeq(num);
 
-        if (cmdName === 'p') {
-            const executeFn = async (signal, ref) => {
-                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
-            };
-            const oldTask = this.queue[num - 1];
-            this.queue[num - 1] = {
+        if (cmdName === 'p' || cmdName === 'd') {
+            let shortcutGroup = null;
+            let effectiveArgs = cmdArgs;
+            const shortcutResult = extractGroupShortcut(cmdArgs);
+            if (shortcutResult) {
+                shortcutGroup = shortcutResult.shortcut;
+                effectiveArgs = shortcutResult.remainingArgs;
+            }
+            const overrideTargets = shortcutGroup
+                ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+                : oldTask.overrideTargets || null;
+
+            let title = oldTask.shortTitle;
+            let fileCount = 1;
+            try {
+                const fetched = await fetchLinkTitle(effectiveArgs);
+                if (fetched && fetched.title) title = shortenQueueTitle(fetched.title);
+                if (fetched && fetched.fileCount) fileCount = fetched.fileCount;
+            } catch (_) {}
+
+            const executeFn = cmdName === 'p'
+                ? async (signal, ref) => {
+                    await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, overrideTargets);
+                }
+                : async (signal, ref) => {
+                    await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, null, false, overrideTargets);
+                };
+
+            this.queue[idx] = {
                 ...oldTask,
-                description: `🎬 TMDB Task: .p ${cmdArgs.substring(0, 40)}...`,
+                type: cmdName === 'p' ? 'p_command' : 'd_command',
+                shortTitle: title,
+                description: cmdName === 'p' ? `🎬 *${title}*` : `📥 *${title}*`,
+                fileCount,
+                overrideTargets,
+                targetGroupName: shortcutGroup ? shortcutGroup.name : oldTask.targetGroupName,
                 commandText: trimmed,
                 executeFn
             };
-            return { success: true, item: this.queue[num - 1] };
-        } else if (cmdName === 'd') {
-            const executeFn = async (signal, ref) => {
-                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
-            };
-            const oldTask = this.queue[num - 1];
-            this.queue[num - 1] = {
-                ...oldTask,
-                description: `📥 Download Task: .d ${cmdArgs.substring(0, 40)}...`,
-                commandText: trimmed,
-                executeFn
-            };
-            return { success: true, item: this.queue[num - 1] };
+            if (histEntry) {
+                histEntry.title = title;
+                histEntry.fileCount = fileCount;
+                if (shortcutGroup) histEntry.targetName = shortcutGroup.name;
+            }
+            this._persistHistory();
+            return { success: true, item: this.queue[idx] };
         } else if (cmdName === 'config') {
-            // Allow editing a config_switch task in the queue
             const groupNum = parseInt(cmdArgs, 10);
             if (isNaN(groupNum) || groupNum < 1) {
-                return { error: `Invalid group number. Use: .qedit ${index} .config <group_number>` };
+                return { error: `Invalid group number. Use: .qedit ${num} .config <group_number>` };
             }
-            // We can't resolve group name here without async, so store a placeholder
-            // The actual group resolution happens at execution time
-            const oldTask = this.queue[num - 1];
             const newExecuteFn = async (signal, ref) => {
-                // Resolve group at execution time using live socket
                 let groupsObj = {};
                 try {
                     const liveConn = await waitForConnectionReady(conn, 30000, signal);
                     groupsObj = await liveConn.groupFetchAllParticipating();
                 } catch (_) {}
-                const groups = Object.values(groupsObj).map(g => ({
-                    jid: g.id,
-                    subject: g.subject || 'Unknown Group'
-                }));
+                const groups = Object.values(groupsObj).map(g => ({ jid: g.id, subject: g.subject || 'Unknown Group' }));
                 if (groupNum > groups.length) {
                     try { await reply(`❌ Group #${groupNum} not found. Only ${groups.length} group(s) available.`); } catch (_) {}
                     return;
                 }
                 const chosen = groups[groupNum - 1];
-                const chosenJid = chosen.jid.replace(/:.*@/, '@');
+                const chosenJid = cleanJid(chosen.jid);
                 const chosenName = chosen.subject;
-                const newSettings = {
+                saveSettings({
                     mode: 'group',
                     groupJid: chosenJid,
                     groupName: chosenName,
                     privateJid: '',
                     privateName: '',
                     targets: [{ jid: chosenJid, name: chosenName, type: 'group' }]
-                };
-                saveSettings(newSettings);
-                console.log(`[QueueManager] Config switch applied (edited): Group → ${chosenName} (${chosenJid})`);
-                try {
-                    await reply(`✅ *Group switched to:* 👥 *${chosenName}*\n\n_Subsequent tasks will send to this group._`);
-                } catch (_) {}
+                });
+                try { await reply(`✅ *Group switched to:* 👥 *${chosenName}*`); } catch (_) {}
             };
-            this.queue[num - 1] = {
+            const title = `Switch → Group #${groupNum}`;
+            this.queue[idx] = {
                 ...oldTask,
                 type: 'config_switch',
-                description: `🔀 Group Switch → *Group #${groupNum}*`,
+                shortTitle: title,
+                description: `🔀 ${title}`,
                 targetGroupName: `Group #${groupNum}`,
                 commandText: `.config ${cmdArgs}`,
                 executeFn: newExecuteFn
             };
-            return { success: true, item: this.queue[num - 1] };
+            if (histEntry) {
+                histEntry.title = title;
+                histEntry.targetName = `Group #${groupNum}`;
+            }
+            this._persistHistory();
+            return { success: true, item: this.queue[idx] };
         } else {
-            return { error: `Only .p, .d, or .config commands can be updated in queue.` };
+            return { error: 'Only .p, .d, or .config commands can be updated in queue.' };
         }
     }
 
     getStatus() {
-        // Show current active group target
-        let currentGroupStr = '';
+        this._pruneHistory();
+
+        let targetStr = 'Personal Chat';
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTargets = curSettings.targets.filter(t => t.type === 'group');
-                if (grpTargets.length > 0) {
-                    currentGroupStr = `\n👥 *Active Group:* ${grpTargets.map(t => `*${t.name}*`).join(', ')}`;
-                }
+                targetStr = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
-                currentGroupStr = `\n👥 *Active Group:* *${curSettings.groupName}*`;
+                targetStr = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                targetStr = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                targetStr = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
 
-        let activeStr = 'None';
-        if (this.activeTask) {
-            activeStr = `⚡ *[PROCESSING]* ${this.activeTask.description}`;
-            if (this.activeTask.linkUrl) {
-                activeStr += `\n       🔗 ${this.activeTask.linkUrl}`;
-            }
-            if (this.activeTask.targetGroupName) {
-                activeStr += `\n       👥 → *${this.activeTask.targetGroupName}*`;
-            }
+        const visible = [...this.history].sort((a, b) => a.seqNum - b.seqNum);
+        const doneCount = visible.filter(i => i.status === 'done').length;
+        const sendingCount = visible.filter(i => i.status === 'sending').length;
+        const pendingCount = visible.filter(i => i.status === 'pending').length;
+        const otherCount = visible.filter(i => ['failed', 'skipped', 'cancelled'].includes(i.status)).length;
+
+        const iconMap = {
+            done: '✅',
+            sending: '⏳',
+            pending: '🕒',
+            failed: '❌',
+            skipped: '⏭️',
+            cancelled: '🛑'
+        };
+
+        const typeLabelMap = {
+            p_command: 'Post',
+            d_command: 'File',
+            search_download: 'File',
+            config_switch: 'Group',
+            listque: 'List'
+        };
+
+        const shown = visible.length > 30 ? visible.slice(-30) : visible;
+        const omitted = visible.length - shown.length;
+
+        const lines = [];
+        if (shown.length === 0) {
+            lines.push('No items in last 24h.');
+        } else {
+            if (omitted > 0) lines.push(`(${omitted} older items hidden)\n`);
+            shown.forEach((it, idx) => {
+                // Start a clean blank line before each .p Post so each Post + its File(s) read together
+                if (idx > 0 && it.type === 'p_command') {
+                    lines.push('');
+                }
+                const icon = iconMap[it.status] || '•';
+                const kind = typeLabelMap[it.type] || 'Task';
+                const filesTag = it.fileCount > 1 ? ` (${it.fileCount} files)` : '';
+                const progTag = (it.status === 'sending' && it.progress) ? ` [${it.progress}]` : '';
+                const targetTag = it.targetName && it.targetName !== targetStr ? ` → ${it.targetName}` : '';
+                const noteTag = (it.status === 'failed' || it.status === 'skipped') && it.note ? ` - ${it.note}` : '';
+                lines.push(`${it.seqNum}. ${icon} ${kind} - ${it.title}${filesTag}${progTag}${targetTag}${noteTag}`);
+            });
         }
 
-        let pendingStr = 'No pending items in queue.';
-        if (this.queue.length > 0) {
-            pendingStr = this.queue.map((t, idx) => {
-                let line = `  \`${idx + 1}\`   ${t.description}`;
-                if (t.linkUrl) {
-                    line += `\n       🔗 ${t.linkUrl}`;
-                }
-                if (t.targetGroupName) {
-                    line += `\n       👥 → *${t.targetGroupName}*`;
-                }
-                return line;
-            }).join('\n\n');
-        }
+        const counts = [`Done: ${doneCount}`, `Sending: ${sendingCount}`, `Pending: ${pendingCount}`];
+        if (otherCount > 0) counts.push(`Other: ${otherCount}`);
 
-        return `📋 *Task Queue Status*${currentGroupStr}\n\n` +
-               `*Currently Processing:*\n${activeStr}\n\n` +
-               `*Pending in Queue (${this.queue.length}):*\n${pendingStr}\n\n` +
-               `_Use \`.c\` to cancel all, \`.qdel <num>\` to remove an item, or \`.qedit <num> <new_cmd>\` to update._`;
+        return `*Queue (24h)* — ${targetStr}\n` +
+               `${counts.join(' | ')}\n\n` +
+               `${lines.join('\n')}\n\n` +
+               `.qdel <#>  |  .qedit <#> <cmd>  |  .skip  |  .c`;
     }
 }
 
@@ -2139,41 +2653,60 @@ function getCleanFileNameFromUrl(urlStr) {
  * Returns { title, url } where title is the best available name.
  */
 async function fetchLinkTitle(rawInput) {
-    if (!rawInput) return { title: 'Media File', url: '' };
+    if (!rawInput) return { title: 'Media File', url: '', fileCount: 0 };
 
-    // Parse multiple items - use first URL found
     const items = parseQueryToItems(rawInput);
     const firstItem = items[0] || rawInput;
     const { customFilename, url } = parseDownloadItem(firstItem);
 
-    // If user already gave a custom name, use that
+    let fileCount = 0;
+    for (const it of items) {
+        const parsed = parseDownloadItem(it);
+        if (parsed.url && /^https?:\/\//i.test(parsed.url) && !/themoviedb\.org/i.test(parsed.url)) {
+            fileCount++;
+        }
+    }
+    if (fileCount === 0) fileCount = Math.max(1, items.length);
+
+    const tmdbCandidate = (customFilename && /themoviedb\.org/i.test(customFilename))
+        ? customFilename
+        : ((url && /themoviedb\.org/i.test(url)) ? url : '');
+
+    if (tmdbCandidate) {
+        const tmdbMatch = tmdbCandidate.match(/themoviedb\.org\/(movie|tv)\/(\d+)(?:[\-/]([^?#]+))?/i);
+        if (tmdbMatch) {
+            const mType = tmdbMatch[1].toLowerCase();
+            const tmdbId = tmdbMatch[2];
+            const seasonMatch = tmdbCandidate.match(/\/season\/(\d+)/i);
+            const seasonNum = seasonMatch ? parseInt(seasonMatch[1], 10) : null;
+            const displayDlUrl = (url && !/themoviedb\.org/i.test(url)) ? url : tmdbCandidate;
+            try {
+                const tmdbData = await withTimeoutAndAbort(fetchTmdbById(tmdbId, mType, seasonNum), 6000, 'TMDB title lookup');
+                if (tmdbData && tmdbData.title) {
+                    const yr = tmdbData.year && tmdbData.year !== 'N/A' ? ` (${tmdbData.year})` : '';
+                    const sTag = (mType === 'tv' && seasonNum !== null) ? ` S${String(seasonNum).padStart(2, '0')}` : '';
+                    return { title: `${tmdbData.title}${yr}${sTag}`, url: displayDlUrl, fileCount };
+                }
+            } catch (_) {}
+            const slug = (tmdbMatch[3] || '').replace(/\/season\/\d+.*/i, '');
+            if (slug) {
+                const titleFromSlug = decodeURIComponent(slug).replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).trim();
+                const sTag = (mType === 'tv' && seasonNum !== null) ? ` S${String(seasonNum).padStart(2, '0')}` : '';
+                return { title: `${titleFromSlug}${sTag}`, url: displayDlUrl, fileCount };
+            }
+            return { title: `TMDB #${tmdbId} (${mType})`, url: displayDlUrl, fileCount };
+        }
+    }
+
     if (customFilename && !customFilename.startsWith('http')) {
-        return { title: customFilename, url };
+        return { title: applyBranding(cleanFileName(customFilename)), url, fileCount };
     }
 
     const targetUrl = url || rawInput.trim();
-    if (!targetUrl.startsWith('http')) return { title: rawInput.substring(0, 60), url: targetUrl };
+    if (!targetUrl.startsWith('http')) return { title: rawInput.substring(0, 60), url: targetUrl, fileCount };
 
-    // TMDB URL: extract title from URL slug (instant, no network)
-    const tmdbMatch = targetUrl.match(/themoviedb\.org\/(movie|tv)\/(\d+)(?:[\-/]([^?#]+))?/i);
-    if (tmdbMatch) {
-        const slug = tmdbMatch[3] || '';
-        if (slug) {
-            // Convert URL slug "the-dark-knight" -> "The Dark Knight"
-            const titleFromSlug = decodeURIComponent(slug)
-                .replace(/[-_]/g, ' ')
-                .replace(/\b\w/g, c => c.toUpperCase())
-                .trim();
-            return { title: `🎬 ${titleFromSlug}`, url: targetUrl };
-        }
-        return { title: `🎬 TMDB #${tmdbMatch[2]} (${tmdbMatch[1]})`, url: targetUrl };
-    }
-
-    // Try to extract filename from URL path/params (no network)
     try {
         const parsedUrl = new URL(targetUrl);
-
-        // Check response-content-disposition or filename query param
         const rcdParam = parsedUrl.searchParams.get('response-content-disposition') || parsedUrl.searchParams.get('filename');
         if (rcdParam) {
             const cdMatch = rcdParam.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
@@ -2183,87 +2716,98 @@ async function fetchLinkTitle(rawInput) {
             if (cdMatch && cdMatch[1]) {
                 const paramName = decodeURIComponent(cdMatch[1].trim());
                 if (paramName && paramName.includes('.') && paramName.length > 3) {
-                    return { title: cleanFileName(paramName), url: targetUrl };
+                    return { title: applyBranding(cleanFileName(paramName)), url: targetUrl, fileCount };
                 }
             }
         }
-
-        // Check URL pathname for recognizable filename
         const urlPath = parsedUrl.pathname;
         const urlFile = urlPath.substring(urlPath.lastIndexOf('/') + 1);
         if (urlFile && urlFile.includes('.') && urlFile.length > 3 && !/^(index|download|d|file|get)\./i.test(urlFile)) {
-            return { title: cleanFileName(decodeURIComponent(urlFile)), url: targetUrl };
+            return { title: applyBranding(cleanFileName(decodeURIComponent(urlFile))), url: targetUrl, fileCount };
         }
     } catch (_) {}
 
-    // Lightweight HEAD request to get Content-Disposition filename
-    try {
-        const parsedHeadUrl = new URL(targetUrl);
-        const headResponse = await axios.head(targetUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Accept': '*/*',
-                'Referer': parsedHeadUrl.origin + '/'
-            },
-            httpsAgent: browserHttpsAgent,
-            timeout: 8000,
-            maxRedirects: 5,
-            validateStatus: (s) => s >= 200 && s < 400
-        });
-        const headCD = (headResponse.headers && headResponse.headers['content-disposition']) || '';
-        if (headCD) {
-            const cdMatch = headCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
-                         || headCD.match(/filename="([^"]+)"/i)
-                         || headCD.match(/filename=([^;\n"'\s]+)/i);
-            if (cdMatch && cdMatch[1]) {
-                const headFilename = decodeURIComponent(cdMatch[1].trim());
-                if (headFilename && headFilename.length > 1) {
-                    return { title: cleanFileName(headFilename), url: targetUrl };
+    if (!isPresignedCloudUrl(targetUrl)) {
+        try {
+            const parsedHeadUrl = new URL(targetUrl);
+            const headResponse = await axios.head(targetUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept': '*/*', 'Referer': parsedHeadUrl.origin + '/' },
+                httpsAgent: browserHttpsAgent,
+                timeout: 5000,
+                maxRedirects: 5,
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+            const headCD = (headResponse.headers && headResponse.headers['content-disposition']) || '';
+            if (headCD) {
+                const cdMatch = headCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
+                             || headCD.match(/filename="([^"]+)"/i)
+                             || headCD.match(/filename=([^;\n"'\s]+)/i);
+                if (cdMatch && cdMatch[1]) {
+                    const headFilename = decodeURIComponent(cdMatch[1].trim());
+                    if (headFilename && headFilename.length > 1) {
+                        return { title: applyBranding(cleanFileName(headFilename)), url: targetUrl, fileCount };
+                    }
                 }
             }
-        }
-        // Check final redirect URL for filename
-        const finalUrl = headResponse.request?.res?.responseUrl || headResponse.config?.url || '';
-        if (finalUrl && finalUrl !== targetUrl) {
-            try {
-                const finalPath = new URL(finalUrl).pathname;
-                const finalFile = finalPath.substring(finalPath.lastIndexOf('/') + 1);
-                if (finalFile && finalFile.includes('.') && finalFile.length > 3) {
-                    return { title: cleanFileName(decodeURIComponent(finalFile)), url: targetUrl };
-                }
-            } catch (_) {}
-        }
-    } catch (_) {}
-
-    // Last resort: lightweight GET to read HTML <title> (first 16KB only)
-    try {
-        const getResponse = await axios.get(targetUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-            httpsAgent: browserHttpsAgent,
-            timeout: 8000,
-            maxRedirects: 5,
-            responseType: 'arraybuffer',
-            maxContentLength: 16384,  // Only read first 16KB
-            validateStatus: (s) => s >= 200 && s < 400
-        });
-        const htmlSample = Buffer.from(getResponse.data).toString('utf8').substring(0, 16000);
-        const titleMatch = htmlSample.match(/<title[^>]*>([^<]+)<\/title>/i);
-        if (titleMatch && titleMatch[1]) {
-            let pageTitle = titleMatch[1].trim()
-                .replace(/\s*[\|\-–—]\s*(Download|Free|Watch|Online|HD|Full|Movie|Series).*/i, '')
-                .trim();
-            if (pageTitle.length > 3 && pageTitle.length < 120) {
-                return { title: pageTitle, url: targetUrl };
+            const finalUrl = headResponse.request?.res?.responseUrl || headResponse.config?.url || '';
+            if (finalUrl && finalUrl !== targetUrl) {
+                try {
+                    const finalFile = new URL(finalUrl).pathname.split('/').pop();
+                    if (finalFile && finalFile.includes('.') && finalFile.length > 3) {
+                        return { title: applyBranding(cleanFileName(decodeURIComponent(finalFile))), url: targetUrl, fileCount };
+                    }
+                } catch (_) {}
             }
-        }
-    } catch (_) {}
+        } catch (_) {}
+    }
 
-    // Fallback: use domain + path  
+    if (!isPresignedCloudUrl(targetUrl)) {
+        try {
+            const getResponse = await axios.get(targetUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Range': 'bytes=0-16383' },
+                httpsAgent: browserHttpsAgent,
+                timeout: 5000,
+                maxRedirects: 5,
+                responseType: 'stream',
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+            const ct = String(getResponse.headers?.['content-type'] || '').toLowerCase();
+            if (!ct || ct.includes('text/html')) {
+                const htmlSample = await new Promise((resolve) => {
+                    const chunks = [];
+                    let total = 0;
+                    const done = () => {
+                        try { getResponse.data.destroy(); } catch (_) {}
+                        resolve(Buffer.concat(chunks).toString('utf8'));
+                    };
+                    getResponse.data.on('data', (c) => {
+                        chunks.push(c);
+                        total += c.length;
+                        if (total >= 16384) done();
+                    });
+                    getResponse.data.on('end', done);
+                    getResponse.data.on('error', done);
+                });
+                const titleMatch = htmlSample.match(/<title[^>]*>([^<]+)<\/title>/i);
+                if (titleMatch && titleMatch[1]) {
+                    let pageTitle = titleMatch[1].trim()
+                        .replace(/\s*[\|\-–—]\s*(Download|Free|Watch|Online|HD|Full|Movie|Series|Nexdrive|HubCloud).*/i, '')
+                        .trim();
+                    if (pageTitle.length > 3 && pageTitle.length < 140) {
+                        return { title: applyBranding(cleanFileName(pageTitle)), url: targetUrl, fileCount };
+                    }
+                }
+            } else {
+                try { getResponse.data.destroy(); } catch (_) {}
+            }
+        } catch (_) {}
+    }
+
     try {
         const u = new URL(targetUrl);
-        return { title: `${u.hostname}${u.pathname.substring(0, 30)}`, url: targetUrl };
+        return { title: `${u.hostname}${u.pathname.substring(0, 24)}`, url: targetUrl, fileCount };
     } catch (_) {}
-    return { title: 'Media File', url: targetUrl };
+    return { title: 'Media File', url: targetUrl, fileCount };
 }
 
 async function sendTmdbPosterAndTrailer(conn, targets, title, mediaType = 'movie', seasonNum = null) {
@@ -3315,6 +3859,10 @@ function parseDownloadItem(item) {
         // (e.g. pre-signed R2/S3 URLs with X-Amz-Algorithm=, X-Amz-Signature=, etc.)
         // Do NOT split — preserve the full original URL intact.
     }
+    // If user pasted HTML-escaped URL (&amp;), decode it so AWS/R2 signatures stay valid
+    if (url.includes('&amp;')) {
+        url = url.replace(/&amp;/g, '&');
+    }
     return { customFilename, url };
 }
 
@@ -3663,7 +4211,7 @@ function extractTitleFromFilename(fileName) {
     return name.trim();
 }
 
-async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, preferredServer = null, silentErrors = false) {
+async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, preferredServer = null, silentErrors = false, overrideTargets = null) {
     console.log("=== DOWNLOAD COMMAND TRIGGERED ===");
     console.log("q:", q);
     try {
@@ -3681,8 +4229,12 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
         const items = parseQueryToItems(q);
 
         const settings = loadSettings();
-        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(settings, senderJid);
+        const effectiveSettings = (Array.isArray(overrideTargets) && overrideTargets.length > 0)
+            ? { mode: overrideTargets[0].type || 'group', targets: overrideTargets }
+            : settings;
+        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(effectiveSettings, senderJid);
         const destJid = primaryJid;
+        console.log(`[DanieDownload] 🎯 Destination target(s): ${activeTargets.map(t => `${t.name || t.jid} (${cleanJid(t.jid)})`).join(', ')}`);
 
         const safeReply = async (textMsg) => {
             try {
@@ -3721,19 +4273,84 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
 
             try {
 
-            // Normalize Pixeldrain URLs via Cloudflare Worker proxy endpoint (bypassing 6GB daily limit)
+            // 1. Normalize Pixeldrain URLs to working direct API endpoint (supports Range 206 resume)
             if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
                 url = applyPixeldrainWorkerProxy(url);
-                console.log('[DanieDownload] Routed Pixeldrain URL via Cloudflare Worker proxy:', url);
+                console.log('[DanieDownload] Normalized Pixeldrain URL:', url);
             }
 
-            // Determine temporary/target filename
-            let tempFilename = targetFilename || ('file_' + Date.now());
-            if (!targetFilename) {
+            // 1b. Handle direct 10Gbps redirector URLs carrying a `link=` parameter (even if domain isn't in isLandingUrl)
+            if (!isDirectMediaUrl(url) && /[?&]link=https?/i.test(url)) {
                 try {
-                    const parsedUrlObj = new URL(url);
-                    
-                    // 1. Check response-content-disposition or filename query parameter (presigned S3 / R2 URLs)
+                    const parsedRedirect = new URL(url);
+                    const linkParam = parsedRedirect.searchParams.get('link');
+                    if (linkParam && /^https?:\/\//i.test(linkParam)) {
+                        url = linkParam;
+                        console.log('[DanieDownload] Extracted direct URL from ?link= parameter:', url);
+                    }
+                } catch (_) {}
+            }
+
+            // 2. Resolve landing/redirector pages (hubcloud, vcloud, nexdrive, etc.) FIRST
+            // and collect ALL prioritized direct server candidates for automatic failover!
+            let downloadCandidates = [{ type: 'Direct', text: 'Direct Link', href: url }];
+            if (isLandingUrl(url)) {
+                try {
+                    const extracted = await extractAllDirectCandidates(url, preferredServer);
+                    if (extracted && extracted.length > 0) {
+                        const directOnly = extracted.filter(c => c.href && !isLandingUrl(c.href));
+                        if (directOnly.length > 0) {
+                            downloadCandidates = directOnly;
+                            // Probe top candidates (up to 4) in parallel to put the fastest live server first
+                            if (downloadCandidates.length > 1) {
+                                const toProbe = downloadCandidates.slice(0, 4);
+                                const rest = downloadCandidates.slice(4);
+                                const probed = await Promise.all(toProbe.map(async (c, idx) => ({
+                                    c, idx, p: await probeDownloadCandidate(c.href, 8000)
+                                })));
+                                const alive = probed.filter(x => x.p.ok);
+                                const dead = probed.filter(x => !x.p.ok);
+                                alive.sort((a, b) => {
+                                    const as = a.p.speedMBs || 0;
+                                    const bs = b.p.speedMBs || 0;
+                                    if (as > 0.2 && bs > 0.2 && Math.max(as, bs) / Math.min(as, bs) >= 2.0) {
+                                        return bs - as;
+                                    }
+                                    return a.idx - b.idx;
+                                });
+                                if (alive.length > 0) {
+                                    downloadCandidates = [
+                                        ...alive.map(x => ({ ...x.c, href: x.p.url || x.c.href, _probe: x.p })),
+                                        ...dead.map(x => x.c),
+                                        ...rest
+                                    ];
+                                    console.log(`[DanieDownload] ✅ Server failover order: ${alive.map(x => `${x.c.type}(${x.p.speedMBs.toFixed(2)} MB/s)`).join(' → ')}`);
+                                }
+                            }
+                            url = downloadCandidates[0].href;
+                            console.log('[DanieDownload] Resolved primary direct URL:', url);
+                        }
+                    } else {
+                        const resolved = await resolveVcloudLink(url, preferredServer);
+                        if (resolved && resolved !== url && !isLandingUrl(resolved)) {
+                            url = resolved;
+                            downloadCandidates = [{ type: 'Resolved', text: 'Resolved Link', href: resolved }];
+                            console.log('[DanieDownload] Resolved redirect URL:', url);
+                        }
+                    }
+                } catch (e) {
+                    console.error('[DanieDownload] Failed to resolve redirect link:', e.message);
+                }
+            }
+
+            if (isLandingUrl(url)) {
+                throw new Error(`The hoster site (${url}) Cloudflare protection blocked link resolution. Please try choosing another server link or mirror.`);
+            }
+
+            // 3. Determine temporary/target filename from the RESOLVED direct URL
+            const extractNameFromUrl = (uStr) => {
+                try {
+                    const parsedUrlObj = new URL(uStr);
                     const rcdParam = parsedUrlObj.searchParams.get('response-content-disposition') || parsedUrlObj.searchParams.get('filename');
                     if (rcdParam) {
                         const cdMatch = rcdParam.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
@@ -3742,29 +4359,32 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                                      || [null, rcdParam];
                         if (cdMatch && cdMatch[1]) {
                             const paramName = decodeURIComponent(cdMatch[1].trim());
-                            if (paramName && paramName.includes('.') && paramName.length > 3) {
-                                tempFilename = paramName;
-                                console.log('[DanieDownload] ✅ Filename extracted from URL query parameter:', tempFilename);
-                            }
+                            if (paramName && paramName.includes('.') && paramName.length > 3) return paramName;
                         }
                     }
+                    const urlPath = parsedUrlObj.pathname;
+                    const urlFile = urlPath.substring(urlPath.lastIndexOf('/') + 1);
+                    if (urlFile && urlFile.includes('.') && urlFile.length > 3) {
+                        return decodeURIComponent(urlFile);
+                    }
+                } catch (_) {}
+                return '';
+            };
 
-                    // 2. Check URL pathname for valid file extension
-                    if (tempFilename.startsWith('file_')) {
-                        const urlPath = parsedUrlObj.pathname;
-                        const urlFile = urlPath.substring(urlPath.lastIndexOf('/') + 1);
-                        if (urlFile && urlFile.includes('.') && urlFile.length > 3) {
-                            tempFilename = decodeURIComponent(urlFile);
-                            console.log('[DanieDownload] ✅ Filename extracted from URL pathname:', tempFilename);
-                        }
-                    }
-                } catch (err) {}
+            let tempFilename = targetFilename || extractNameFromUrl(url) || ('file_' + Date.now());
+            if (!targetFilename && tempFilename.startsWith('file_') && downloadCandidates[0]?._probe?.contentDisposition) {
+                const pCD = downloadCandidates[0]._probe.contentDisposition;
+                const cdMatch = pCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
+                             || pCD.match(/filename="([^"]+)"/i)
+                             || pCD.match(/filename=([^;\n"'\s]+)/i);
+                if (cdMatch && cdMatch[1]) {
+                    const pName = decodeURIComponent(cdMatch[1].trim());
+                    if (pName && pName.length > 1) tempFilename = pName;
+                }
             }
 
-            // ── HEAD request for filename pre-detection (only if filename is still unknown / file_) ──
-            // S3/R2 presigned URLs reject HEAD requests with 403 because AWS signatures are method-bound.
-            // If filename was already extracted from query/path, skip HEAD request entirely!
-            if (!targetFilename && tempFilename.startsWith('file_')) {
+            // Skip HEAD request for presigned cloud storage URLs (R2/S3 reject HEAD with 403)
+            if (!targetFilename && tempFilename.startsWith('file_') && !isPresignedCloudUrl(url)) {
                 try {
                     const parsedHeadUrl = new URL(url);
                     const headResponse = await axios.head(url, {
@@ -3774,13 +4394,12 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                             'Referer': parsedHeadUrl.origin + '/'
                         },
                         httpsAgent: browserHttpsAgent,
-                        timeout: 15000,
+                        timeout: 10000,
                         maxRedirects: 10,
                         validateStatus: (s) => s >= 200 && s < 400
                     });
                     const headCD = (headResponse.headers && headResponse.headers['content-disposition']) || '';
                     if (headCD) {
-                        // Try filename*= (RFC 5987) first, then filename="...", then filename=...
                         const cdMatch = headCD.match(/filename\*=(?:UTF-8''|utf-8'')([^;\n"']+)/i)
                                      || headCD.match(/filename="([^"]+)"/i)
                                      || headCD.match(/filename=([^;\n"'\s]+)/i);
@@ -3792,17 +4411,13 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                             }
                         }
                     }
-                    // Also check the final redirected URL for a filename
                     const finalUrl = headResponse.request?.res?.responseUrl || headResponse.config?.url || '';
                     if (finalUrl && tempFilename.startsWith('file_')) {
-                        try {
-                            const finalPath = new URL(finalUrl).pathname;
-                            const finalFile = finalPath.substring(finalPath.lastIndexOf('/') + 1);
-                            if (finalFile && finalFile.includes('.') && finalFile.length > 3) {
-                                tempFilename = decodeURIComponent(finalFile);
-                                console.log('[DanieDownload] ✅ Filename from final redirect URL:', tempFilename);
-                            }
-                        } catch (_) {}
+                        const fName = extractNameFromUrl(finalUrl);
+                        if (fName) {
+                            tempFilename = fName;
+                            console.log('[DanieDownload] ✅ Filename from final redirect URL:', tempFilename);
+                        }
                     }
                 } catch (headErr) {
                     console.log('[DanieDownload] HEAD request for filename pre-detection failed (non-fatal):', headErr.message);
@@ -3821,44 +4436,63 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
             tempFilePath = path.join(__dirname, 'tmp_' + Date.now() + '_' + safeTempFilename);
             itemDisplayName = targetFilename || tempFilename || itemDisplayName;
 
-            // If the URL points to a redirector/landing page, resolve it first
-            if (isLandingUrl(url)) {
-                try {
-                    const resolved = await resolveVcloudLink(url, preferredServer);
-                    if (resolved && resolved !== url && !isLandingUrl(resolved)) {
-                        url = resolved;
-                        console.log('[DanieDownload] Resolved redirect URL:', url);
-                    } else {
-                        // Sub-options fallback if direct resolution returned same landing link
-                        const subOpts = await extractSubOptions(url);
-                        if (subOpts && subOpts.length > 0 && subOpts[0].href && !isLandingUrl(subOpts[0].href)) {
-                            url = subOpts[0].href;
-                            console.log('[DanieDownload] Resolved via sub-options fallback:', url);
-                        }
-                    }
-                } catch (e) {
-                    console.error('[DanieDownload] Failed to resolve redirect link:', e.message);
-                }
-            }
-
-            if (isLandingUrl(url)) {
-                throw new Error(`The hoster site (${url}) Cloudflare protection blocked link resolution. Please try choosing another server link or mirror.`);
-            }
-
             if (activeDownloadRef) {
                 activeDownloadRef.filePath = tempFilePath;
             }
 
             // Notify user if single movie download starting
             const isMovieSingle = items.length === 1 && !/S\d+\s*E\d+|\bE\d+\b|\bEpisode\s*\d+/i.test(url) && !/S\d+\s*E\d+|\bE\d+\b|\bEpisode\s*\d+/i.test(q || '');
+            if (activeDownloadRef && activeDownloadRef.seqNum) {
+                if (tempFilename && !tempFilename.startsWith('file_')) {
+                    if (items.length === 1) {
+                        globalTaskQueue.updateTitle(activeDownloadRef.seqNum, applyBranding(cleanFileName(tempFilename)));
+                    } else {
+                        globalTaskQueue.updateProgress(activeDownloadRef.seqNum, `${i + 1}/${items.length}`);
+                    }
+                } else if (items.length > 1) {
+                    globalTaskQueue.updateProgress(activeDownloadRef.seqNum, `${i + 1}/${items.length}`);
+                }
+            }
+
             if (isMovieSingle && i === 0) {
                 try {
                     await reply('⏳ *Downloading, please wait . . .*');
                 } catch (_) {}
             }
 
-            // Download using resume-enabled download function
-            const responseHeaders = await downloadFileWithResume(url, tempFilePath, {}, abortSignal);
+            // 4. Download with automatic multi-server failover + video container integrity verification!
+            let responseHeaders = {};
+            let lastDlErr = null;
+            for (let ci = 0; ci < downloadCandidates.length; ci++) {
+                const cand = downloadCandidates[ci];
+                if (abortSignal && abortSignal.aborted) throw new Error('Aborted');
+                try {
+                    if (downloadCandidates.length > 1) {
+                        console.log(`[DanieDownload] 🔄 Download server ${ci + 1}/${downloadCandidates.length} [${cand.type || 'Direct'}]: ${cand.href.slice(0, 90)}...`);
+                    }
+                    responseHeaders = await downloadFileWithResume(cand.href, tempFilePath, {}, abortSignal);
+                    url = cand.href;
+                    // Update tempFilename if previous candidate lacked a name
+                    if (!targetFilename && tempFilename.startsWith('file_')) {
+                        const candName = extractNameFromUrl(cand.href);
+                        if (candName) tempFilename = candName;
+                    }
+                    lastDlErr = null;
+                    break;
+                } catch (candDlErr) {
+                    if (candDlErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                        throw new Error('Aborted');
+                    }
+                    lastDlErr = candDlErr;
+                    try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                    if (ci < downloadCandidates.length - 1) {
+                        console.warn(`[DanieDownload] ⚠️ Server [${cand.type || 'Direct'}] failed (${candDlErr.message}). Failing over to next server...`);
+                    }
+                }
+            }
+            if (lastDlErr) {
+                throw lastDlErr;
+            }
 
             if (abortSignal && abortSignal.aborted) {
                 throw new Error('Aborted');
@@ -4066,7 +4700,18 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                             
                             await safeReply(`📥 Uploading *${fi + 1}/${totalFiles}*: *${path.basename(finalFileName)}* (${fileSizeInMB} MB)`);
 
-                            // Upload with automatic live-socket reconnect + 1 extra cooldown recovery round before skipping
+                                        const archExtLower = (fileExt || '').toLowerCase();
+                            if (['mp4', 'mkv', 'avi', 'webm', 'mov', 'm4v', 'flv', 'ts'].includes(archExtLower)) {
+                                const archIntegrity = await verifyVideoContainerIntegrity(extractedFilePath);
+                                if (!archIntegrity.ok) {
+                                    throw new Error(`Extracted video is corrupted (${archIntegrity.reason})`);
+                                }
+                                if (['mp4', 'm4v', 'mov'].includes(archExtLower)) {
+                                    try { await remuxFileToFaststart(extractedFilePath); } catch (_) {}
+                                }
+                            }
+
+                // Upload with automatic live-socket reconnect + 1 extra cooldown recovery round before skipping
                             let uploadSucceeded = false;
                             let lastUploadErr = null;
                             const maxFileRounds = 2;
@@ -4192,6 +4837,28 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                         }
                     } catch (sampleErr) {
                         if (sampleErr.message.includes('HTML error page') || sampleErr.message.includes('0 bytes')) throw sampleErr;
+                    }
+                }
+
+                // Validate video container integrity via ffprobe (catches truncated/corrupted downloads
+                // that would fail to play on recipients' phones). For MP4/M4V/MOV, apply fast lossless
+                // +faststart remux (moov atom at start) for instant smooth WhatsApp/mobile playback.
+                const isVideoExt = ['mp4', 'mkv', 'avi', 'webm', 'mov', 'm4v', 'flv', 'ts'].includes(extLower);
+                if (isVideoExt) {
+                    const integrity = await verifyVideoContainerIntegrity(tempFilePath);
+                    if (!integrity.ok) {
+                        try { fs.unlinkSync(tempFilePath); } catch (_) {}
+                        throw new Error(`Downloaded video is corrupted or incomplete (${integrity.reason}).`);
+                    }
+                    if (!integrity.skipped) {
+                        console.log(`[DanieDownload] ✅ Video integrity verified: ${integrity.format}, duration=${integrity.duration.toFixed(1)}s`);
+                    }
+                    if (['mp4', 'm4v', 'mov'].includes(extLower)) {
+                        try {
+                            await remuxFileToFaststart(tempFilePath);
+                        } catch (remuxErr) {
+                            console.warn('[DanieDownload] Non-fatal faststart remux skipped:', remuxErr.message);
+                        }
                     }
                 }
 
@@ -4337,7 +5004,7 @@ let globalProgressState = {
     statusMsg: null
 };
 
-async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null) {
+async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal = null, activeDownloadRef = null, overrideTargets = null) {
     console.log("=== P COMMAND TRIGGERED ===");
     console.log("q:", q);
     try {
@@ -4354,7 +5021,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
             try { await reply(textMsg); } catch (_) {}
         };
 
-        const items = q.split(',').map(item => item.trim()).filter(Boolean);
+        const items = parseQueryToItems(q);
         
         let { customFilename: firstCustomName, url: firstUrl } = parseDownloadItem(items[0]);
         let tmdb = null;
@@ -4387,8 +5054,18 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
         }
 
         const settings = loadSettings();
-        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(settings, senderJid);
+        const effectiveSettings = (Array.isArray(overrideTargets) && overrideTargets.length > 0)
+            ? { mode: overrideTargets[0].type || 'group', targets: overrideTargets }
+            : settings;
+        const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(effectiveSettings, senderJid);
         const destJid = primaryJid;
+        console.log(`[DanieDownload] 🎯 Destination target(s): ${activeTargets.map(t => `${t.name || t.jid} (${cleanJid(t.jid)})`).join(', ')}`);
+
+        if (activeDownloadRef && activeDownloadRef.seqNum && tmdb && tmdb.title) {
+            const yr = tmdb.year && tmdb.year !== 'N/A' ? ` (${tmdb.year})` : '';
+            const sTag = (mediaType === 'tv' && specifiedSeason !== null) ? ` S${String(specifiedSeason).padStart(2, '0')}` : '';
+            globalTaskQueue.updateTitle(activeDownloadRef.seqNum, `${tmdb.title}${yr}${sTag}`);
+        }
 
         // Auto-register to Daily Releases Tracker (1 AM reset)
         try {
@@ -4619,7 +5296,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
             const downloadQuery = downloadItems.join(', ');
             console.log(`[DanieWatch] Executing media downloads for .p command: ${downloadQuery}`);
             await updatePStatus(`⏳ *[3/3] Initializing media download(s)...*`, true);
-            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true);
+            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true, overrideTargets);
             await updatePStatus(`✅ *[3/3] Completed processing for:* *${tmdb.title}*`, true);
         } else {
             await updatePStatus(`✅ *Processing completed for:* *${tmdb.title}*`, true);
@@ -5346,7 +6023,6 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         return reply('❌ Please provide a download link!\n*Example:* \`.d https://example.com/file.mp4\`\n\n*Group shortcuts:* \`.d i link\` \`.d e link\` \`.d c link\` \`.d k link\` \`.d l link\`');
     }
 
-    // Check for group shortcut letter (e.g. .d i link, .d e link)
     let shortcutGroup = null;
     let effectiveArgs = args.trim();
     const shortcutResult = extractGroupShortcut(args);
@@ -5355,18 +6031,22 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         effectiveArgs = shortcutResult.remainingArgs;
     }
 
-    // Fetch proper title for queue display
+    const overrideTargets = shortcutGroup
+        ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+        : null;
+
     let linkTitle = 'Media File';
+    let fileCount = 1;
     let displayUrl = effectiveArgs;
     try {
         const fetched = await fetchLinkTitle(effectiveArgs);
         linkTitle = fetched.title || 'Media File';
+        fileCount = fetched.fileCount || 1;
         displayUrl = fetched.url || effectiveArgs;
     } catch (_) {
         linkTitle = getCleanFileNameFromUrl(effectiveArgs);
     }
 
-    // Determine target group: shortcut overrides global config
     let currentGroupName = '';
     if (shortcutGroup) {
         currentGroupName = shortcutGroup.name;
@@ -5374,51 +6054,40 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTarget = curSettings.targets.find(t => t.type === 'group');
-                if (grpTarget) currentGroupName = grpTarget.name;
+                currentGroupName = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
                 currentGroupName = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                currentGroupName = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                currentGroupName = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
     }
 
+    const shortTitle = shortenQueueTitle(linkTitle);
     const task = {
         type: 'd_command',
-        description: `📥 *${linkTitle}*`,
+        shortTitle,
+        fileCount,
+        description: `📥 *${shortTitle}*`,
         linkUrl: displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl,
         targetGroupName: currentGroupName || undefined,
+        overrideTargets,
         commandText: `.d ${args}`,
         senderJid,
         from,
+        conn,
         executeFn: async (signal, ref) => {
-            // If shortcut group specified, temporarily switch settings for this task
-            let originalSettings = null;
-            if (shortcutGroup) {
-                originalSettings = loadSettings();
-                const tempSettings = {
-                    mode: 'group',
-                    groupJid: shortcutGroup.jid,
-                    groupName: shortcutGroup.name,
-                    privateJid: '',
-                    privateName: '',
-                    targets: [{ jid: shortcutGroup.jid, name: shortcutGroup.name, type: 'group' }]
-                };
-                saveSettings(tempSettings);
-            }
-            try {
-                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
-            } finally {
-                // Restore original settings after task completes (if shortcut was used)
-                if (originalSettings) {
-                    saveSettings(originalSettings);
-                }
-            }
+            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, null, false, overrideTargets);
         }
     };
+    const wasBusy = !!(globalTaskQueue.activeTask && globalTaskQueue.isProcessing);
     const queuedTask = globalTaskQueue.add(task);
-    if (globalTaskQueue.activeTask && globalTaskQueue.activeTask.id !== queuedTask.id) {
-        const groupLabel = currentGroupName ? `\n👥 → *${currentGroupName}*` : '';
-        await reply(`📥 *Task Added to Queue* (Position #${globalTaskQueue.queue.length}):\n📌 *${linkTitle}*\n🔗 ${displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl}${groupLabel}`);
+    if (wasBusy) {
+        const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
+        const targetTag = currentGroupName ? ` → ${currentGroupName}` : '';
+        await reply(`Queued #${queuedTask.seqNum} - File - ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
@@ -5427,7 +6096,6 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         return reply('❌ Please provide a TMDB link and download url(s)!\n*Example:* \`.p https://themoviedb.org/movie/123 = https://link.com\`\n\n*Group shortcuts:* \`.p i link\` \`.p e link\` \`.p c link\` \`.p k link\` \`.p l link\`');
     }
 
-    // Check for group shortcut letter (e.g. .p i link, .p e link)
     let shortcutGroup = null;
     let effectiveArgs = args.trim();
     const shortcutResult = extractGroupShortcut(args);
@@ -5436,12 +6104,17 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         effectiveArgs = shortcutResult.remainingArgs;
     }
 
-    // Extract TMDB title from the URL for professional queue display
+    const overrideTargets = shortcutGroup
+        ? [{ jid: cleanJid(shortcutGroup.jid), name: shortcutGroup.name, type: 'group' }]
+        : null;
+
     let pLabel = '';
+    let fileCount = 1;
     let displayUrl = '';
     try {
         const fetched = await fetchLinkTitle(effectiveArgs);
         pLabel = fetched.title || '';
+        fileCount = fetched.fileCount || 1;
         displayUrl = fetched.url || '';
     } catch (_) {}
 
@@ -5451,7 +6124,6 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         pLabel = tmdbUrl.length > 60 ? tmdbUrl.substring(0, 57) + '...' : tmdbUrl;
     }
 
-    // Determine target group: shortcut overrides global config
     let currentGroupName = '';
     if (shortcutGroup) {
         currentGroupName = shortcutGroup.name;
@@ -5459,51 +6131,40 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
         try {
             const curSettings = loadSettings();
             if (curSettings.targets && curSettings.targets.length > 0) {
-                const grpTarget = curSettings.targets.find(t => t.type === 'group');
-                if (grpTarget) currentGroupName = grpTarget.name;
+                currentGroupName = curSettings.targets.map(t => t.name).join(', ');
             } else if (curSettings.mode === 'group' && curSettings.groupName) {
                 currentGroupName = curSettings.groupName;
+            } else if (curSettings.privateName) {
+                currentGroupName = curSettings.privateName;
+            } else if (curSettings.privateJid) {
+                currentGroupName = `+${cleanJid(curSettings.privateJid).split('@')[0]}`;
             }
         } catch (_) {}
     }
 
+    const shortTitle = shortenQueueTitle(pLabel);
     const task = {
         type: 'p_command',
-        description: `🎬 Post: *${pLabel}*`,
+        shortTitle,
+        fileCount,
+        description: `🎬 *${shortTitle}*`,
         linkUrl: displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl,
         targetGroupName: currentGroupName || undefined,
+        overrideTargets,
         commandText: `.p ${args}`,
         senderJid,
         from,
+        conn,
         executeFn: async (signal, ref) => {
-            // If shortcut group specified, temporarily switch settings for this task
-            let originalSettings = null;
-            if (shortcutGroup) {
-                originalSettings = loadSettings();
-                const tempSettings = {
-                    mode: 'group',
-                    groupJid: shortcutGroup.jid,
-                    groupName: shortcutGroup.name,
-                    privateJid: '',
-                    privateName: '',
-                    targets: [{ jid: shortcutGroup.jid, name: shortcutGroup.name, type: 'group' }]
-                };
-                saveSettings(tempSettings);
-            }
-            try {
-                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
-            } finally {
-                // Restore original settings after task completes (if shortcut was used)
-                if (originalSettings) {
-                    saveSettings(originalSettings);
-                }
-            }
+            await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref, overrideTargets);
         }
     };
+    const wasBusy = !!(globalTaskQueue.activeTask && globalTaskQueue.isProcessing);
     const queuedTask = globalTaskQueue.add(task);
-    if (globalTaskQueue.activeTask && globalTaskQueue.activeTask.id !== queuedTask.id) {
-        const groupLabel = currentGroupName ? `\n👥 → *${currentGroupName}*` : '';
-        await reply(`🎬 *Task Added to Queue* (Position #${globalTaskQueue.queue.length}):\n📌 *${pLabel}*${displayUrl ? '\n🔗 ' + (displayUrl.length > 80 ? displayUrl.substring(0, 77) + '...' : displayUrl) : ''}${groupLabel}`);
+    if (wasBusy) {
+        const filesTag = fileCount > 1 ? ` (${fileCount} files)` : '';
+        const targetTag = currentGroupName ? ` → ${currentGroupName}` : '';
+        await reply(`Queued #${queuedTask.seqNum} - Post - ${shortTitle}${filesTag}${targetTag}`);
     }
 };
 
@@ -5583,7 +6244,7 @@ DANIE_COMMANDS['skip'] = async (conn, mek, from, senderJid, args, reply) => {
     const nextMsg = res.pendingCount > 0
         ? `\n▶️ Continuing automatically with the next queued task (*${res.pendingCount}* remaining).`
         : `\n✅ Queue is now idle.`;
-    await reply(`⏭️ *Skipped Active Task:*\n📌 ${res.description}${nextMsg}`);
+    await reply(`⏭️ Skipped *${res.seqNum ? '#' + res.seqNum : 'task'}*: *${res.description}*${nextMsg}`);
 };
 DANIE_COMMANDS['next'] = DANIE_COMMANDS['skip'];
 DANIE_COMMANDS['skipcurrent'] = DANIE_COMMANDS['skip'];
@@ -5597,34 +6258,34 @@ DANIE_COMMANDS['qstatus'] = DANIE_COMMANDS['que'];
 
 DANIE_COMMANDS['qdel'] = async (conn, mek, from, senderJid, args, reply) => {
     if (!args || !args.trim()) {
-        return reply('❌ Please specify the queue item number to delete (e.g. \`.qdel 1\`).');
+        return reply('❌ Please specify the fixed queue #number (e.g. \`.qdel 4\`).');
     }
-    const removed = globalTaskQueue.remove(args.trim());
-    if (removed) {
-        await reply(`✅ Removed item from queue:\n📌 *${removed.description}*`);
+    const res = globalTaskQueue.remove(args.trim());
+    if (res && res.item) {
+        await reply(`🛑 Removed *#${res.item.seqNum}*: *${res.item.shortTitle || res.item.description}*`);
     } else {
-        await reply(`❌ Invalid queue position. Use \`.que\` to check active queue items.`);
+        await reply(`❌ ${(res && res.error) || 'Invalid queue number.'}`);
     }
 };
 DANIE_COMMANDS['qremove'] = DANIE_COMMANDS['qdel'];
 
 DANIE_COMMANDS['qedit'] = async (conn, mek, from, senderJid, args, reply) => {
     if (!args || !args.trim()) {
-        return reply('❌ Usage: \`.qedit <number> <new_command>\`\nExample: \`.qedit 1 .p https://tmdb.org/... = link\`');
+        return reply('❌ Usage: \`.qedit <#> <new_command>\`\nExample: \`.qedit 4 .p https://themoviedb.org/movie/550 = link\`');
     }
     const parts = args.trim().split(/\s+/);
     const indexNum = parts[0];
     const newCmd = parts.slice(1).join(' ');
 
     if (!newCmd) {
-        return reply('❌ Please provide the new command string after the index number.');
+        return reply('❌ Please provide the new command string after the queue #number.');
     }
 
-    const res = globalTaskQueue.updateCommand(indexNum, newCmd, conn, mek, from, senderJid, reply);
+    const res = await globalTaskQueue.updateCommand(indexNum, newCmd, conn, mek, from, senderJid, reply);
     if (res.error) {
         await reply(`❌ ${res.error}`);
     } else {
-        await reply(`✅ Updated queue item #${indexNum}:\n📌 *${res.item.description}*`);
+        await reply(`✅ Updated *#${res.item.seqNum}*: *${res.item.shortTitle || res.item.description}*`);
     }
 };
 

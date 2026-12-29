@@ -171,7 +171,7 @@ async function connectToWA() {
         },
         browser: Browsers.ubuntu('Chrome'),
         msgRetryCounterCache,
-        defaultQueryTimeoutMs: undefined,
+        defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 60000,
         keepAliveIntervalMs: 25000,
 

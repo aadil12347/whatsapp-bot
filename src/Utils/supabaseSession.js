@@ -233,12 +233,12 @@ async function downloadSessionFromSupabase(sessionDir = path.join(__dirname, '..
             console.error('❌ Failed to query Supabase bot_session:', error.message);
         }
 
-        // Resilient fallback: if id=1 is missing or lacks creds.json, check any recent row (excluding lock id=2)
+        // Resilient fallback: if id=1 is missing or lacks creds.json, check any recent row (excluding lock id=2 and config id=3)
         if (!data || !data.session_data || !data.session_data['creds.json']) {
             const { data: fallbackRows, error: fallbackErr } = await supabase
                 .from('bot_session')
                 .select('session_data, updated_at')
-                .neq('id', 2)
+                .not('id', 'in', '(2,3)')
                 .order('updated_at', { ascending: false })
                 .limit(1);
 
@@ -455,10 +455,79 @@ async function releaseBotLock() {
     } catch (_) {}
 }
 
+/**
+ * Persist bot configuration (download_settings + 24h queue_history) in Supabase row id=3
+ * so it survives restarts, crashes, AND fresh re-pairing (clean_pair.js only deletes id=1).
+ */
+async function saveBotConfigToSupabase(partialConfig = {}) {
+    try {
+        const supabase = getSupabaseClient();
+        if (!supabase) return false;
+
+        let existing = {};
+        try {
+            const { data } = await supabase
+                .from('bot_session')
+                .select('session_data')
+                .eq('id', 3)
+                .maybeSingle();
+            if (data && data.session_data && typeof data.session_data === 'object') {
+                existing = data.session_data;
+            }
+        } catch (_) {}
+
+        const merged = {
+            ...existing,
+            ...partialConfig,
+            updated_at_ms: Date.now()
+        };
+
+        const { error } = await supabase
+            .from('bot_session')
+            .upsert({
+                id: 3,
+                session_data: merged,
+                updated_at: new Date().toISOString()
+            }, { onConflict: 'id' });
+
+        if (error) {
+            console.warn('[BotConfig] Failed to save config to Supabase:', error.message);
+            return false;
+        }
+        return true;
+    } catch (err) {
+        console.warn('[BotConfig] Exception saving config to Supabase:', err.message || err);
+        return false;
+    }
+}
+
+async function loadBotConfigFromSupabase() {
+    try {
+        const supabase = getSupabaseClient();
+        if (!supabase) return null;
+
+        const { data, error } = await supabase
+            .from('bot_session')
+            .select('session_data')
+            .eq('id', 3)
+            .maybeSingle();
+
+        if (error || !data || !data.session_data || typeof data.session_data !== 'object') {
+            return null;
+        }
+        return data.session_data;
+    } catch (err) {
+        console.warn('[BotConfig] Exception loading config from Supabase:', err.message || err);
+        return null;
+    }
+}
+
 module.exports = {
     uploadSessionToSupabase,
     downloadSessionFromSupabase,
     clearSupabaseSession,
+    saveBotConfigToSupabase,
+    loadBotConfigFromSupabase,
     acquireBotLock,
     releaseBotLock,
     heartbeatBotLock
