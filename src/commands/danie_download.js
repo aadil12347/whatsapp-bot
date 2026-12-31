@@ -1456,6 +1456,16 @@ function sanitizeFinalMediaFileName(name, fileExt = '') {
     return clean.slice(0, 140) || 'Media';
 }
 
+function getAdaptiveAria2cConnections(url) {
+    try {
+        const host = new URL(url).hostname.toLowerCase();
+        if (host.includes('pixeldrain')) return 2;
+        if (host.includes('googleusercontent.com') || host.includes('drive.google.com')) return 2;
+        if (host.includes('r2.cloudflarestorage.com') || host.includes('.r2.dev')) return 6;
+    } catch (_) {}
+    return 16;
+}
+
 async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null, expectedTotalBytes = 0) {
     if (!isAria2cAvailable()) return false;
     if (abortSignal && abortSignal.aborted) {
@@ -1466,15 +1476,16 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     const outName = path.basename(tempFilePath);
     const ariaControlFile = tempFilePath + '.aria2';
     const startMs = Date.now();
+    const maxConns = getAdaptiveAria2cConnections(url);
 
     const args = [
-        '--max-connection-per-server=16',
-        '--split=16',
+        `--max-connection-per-server=${maxConns}`,
+        `--split=${maxConns}`,
         '--min-split-size=1M',
         '--file-allocation=none',
         '--stream-piece-selector=geom',
         '--disable-ipv6=true',
-        '--max-tries=8',
+        '--max-tries=5',
         '--retry-wait=2',
         '--connect-timeout=15',
         '--timeout=45',
@@ -1495,7 +1506,7 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     }
     args.push(url);
 
-    console.log('[DanieDownload] ⚡ Starting 16-connection parallel download via aria2c...');
+    console.log(`[DanieDownload] ⚡ Starting ${maxConns}-connection parallel download via aria2c...`);
 
     return new Promise((resolve, reject) => {
         let settled = false;
@@ -1572,6 +1583,9 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
                 stdoutCarry = lines.pop() || '';
                 for (const line of lines) {
                     const trimmed = line.trim();
+                    if (/\[ERROR\]|errorCode=|Exception:|status=\d{3}/i.test(trimmed) && stderrBuf.length < 1000) {
+                        stderrBuf += (stderrBuf ? ' | ' : '') + trimmed.slice(0, 220);
+                    }
                     if (/DL:|MiB\/|KiB\/|GiB\/|\[#|\d+%/.test(trimmed)) {
                         lastActivityTime = Date.now();
                         console.log(`[aria2c] ${trimmed.slice(0, 140)}`);
@@ -1653,109 +1667,268 @@ async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null
     });
 }
 
-async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abortSignal = null) {
+async function readAxiosErrorSnippet(errOrData, maxBytes = 1500) {
+    const data = errOrData && errOrData.response ? errOrData.response.data : errOrData;
+    if (!data) return '';
+    try {
+        let raw = '';
+        if (typeof data === 'string') {
+            raw = data;
+        } else if (Buffer.isBuffer(data)) {
+            raw = data.toString('utf8');
+        } else if (typeof data.on === 'function') {
+            raw = await new Promise((resolve) => {
+                const chunks = [];
+                let total = 0;
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    try { data.destroy(); } catch (_) {}
+                    resolve(Buffer.concat(chunks).toString('utf8'));
+                };
+                const t = setTimeout(finish, 2000);
+                data.on('data', (chunk) => {
+                    const need = maxBytes - total;
+                    if (need <= 0) { clearTimeout(t); return finish(); }
+                    chunks.push(chunk.length > need ? chunk.subarray(0, need) : chunk);
+                    total += Math.min(chunk.length, need);
+                    if (total >= maxBytes) { clearTimeout(t); finish(); }
+                });
+                data.on('end', () => { clearTimeout(t); finish(); });
+                data.on('error', () => { clearTimeout(t); finish(); });
+                data.on('close', () => { clearTimeout(t); finish(); });
+            });
+        } else if (typeof data === 'object') {
+            raw = JSON.stringify(data);
+        }
+        raw = (raw || '').trim();
+        if (!raw) return '';
+        const xmlCode = raw.match(/<Code>([^<]+)<\/Code>/i)?.[1];
+        const xmlMsg = raw.match(/<Message>([^<]+)<\/Message>/i)?.[1];
+        if (xmlCode || xmlMsg) {
+            return [xmlCode, xmlMsg].filter(Boolean).join(': ').slice(0, 180);
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            const msg = [parsed.value, parsed.message, parsed.error].filter(Boolean).join(': ');
+            if (msg) return String(msg).slice(0, 180);
+        } catch (_) {}
+        const title = raw.match(/<title>([^<]+)<\/title>/i)?.[1];
+        if (title) return title.trim().slice(0, 180);
+        return raw.replace(/\s+/g, ' ').slice(0, 180);
+    } catch (_) {
+        return '';
+    }
+}
+
+function buildDownloadHeaderProfiles(url, customHeaders = {}) {
     const parsedUrl = new URL(url);
-    const defaultHeaders = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Sec-Ch-Ua': '"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"',
-        'Sec-Ch-Ua-Mobile': '?0',
-        'Sec-Ch-Ua-Platform': '"Windows"',
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'cross-site',
-        'Upgrade-Insecure-Requests': '1',
-        'Referer': parsedUrl.origin + '/',
-        'Origin': parsedUrl.origin
-    };
-    const headers = { ...defaultHeaders, ...customHeaders };
-
-    // Pre-signed S3/R2/cloud storage URLs reject browser-impersonation headers (Sec-Fetch-*, Origin, etc.)
-    // Strip them to avoid HTTP 400 errors from Cloudflare R2, AWS S3, Backblaze B2, etc.
+    const hostLower = parsedUrl.hostname.toLowerCase();
     const isPresignedCloud = isPresignedCloudUrl(url);
-    if (isPresignedCloud) {
-        delete headers['Sec-Ch-Ua'];
-        delete headers['Sec-Ch-Ua-Mobile'];
-        delete headers['Sec-Ch-Ua-Platform'];
-        delete headers['Sec-Fetch-Dest'];
-        delete headers['Sec-Fetch-Mode'];
-        delete headers['Sec-Fetch-Site'];
-        delete headers['Upgrade-Insecure-Requests'];
-        delete headers['Origin'];
-        delete headers['Referer'];
-        headers['Accept'] = '*/*';
-        console.log('[DanieDownload] Pre-signed cloud URL detected — stripped browser-specific headers to avoid 400 errors.');
+    const isPixeldrain = hostLower.includes('pixeldrain');
+    const isGoogleVideo = hostLower.includes('googleusercontent.com') || hostLower.includes('drive.google.com');
+
+    const authHeaders = {};
+    if (isPixeldrain && process.env.PIXELDRAIN_API_KEY) {
+        authHeaders['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
     }
 
-    if (parsedUrl.hostname.includes('pixeldrain') && process.env.PIXELDRAIN_API_KEY) {
-        headers['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
+    const withCustom = (base) => ({ ...base, ...authHeaders, ...customHeaders });
+
+    // Profile 1 (Minimal / CDN-safe): Avoids PixelDrain hotlink_detected 403 and R2/S3 400 errors!
+    const profiles = [
+        {
+            name: 'minimal',
+            useBrowserAgent: true,
+            headers: withCustom({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+                'Accept': '*/*'
+            })
+        },
+        // Profile 2 (Bare / Default Node TLS): Tests without custom TLS cipher suite or Chrome UA
+        {
+            name: 'bare-default-tls',
+            useBrowserAgent: false,
+            headers: withCustom({
+                'Accept': '*/*'
+            })
+        }
+    ];
+
+    // Profile 3 (Browser navigation WITHOUT spoofed Referer/Origin — safe for direct media links)
+    if (!isPresignedCloud) {
+        profiles.push({
+            name: 'browser-no-referer',
+            useBrowserAgent: true,
+            headers: withCustom({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,video/webm,video/mp4,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Sec-Ch-Ua': '"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"',
+                'Sec-Ch-Ua-Mobile': '?0',
+                'Sec-Ch-Ua-Platform': '"Windows"',
+                'Sec-Fetch-Dest': 'document',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none',
+                'Upgrade-Insecure-Requests': '1'
+            })
+        });
     }
+
+    // Profile 4 (Same-origin Referer): Only for non-presigned, non-pixeldrain, non-Google hosts that require Referer
+    if (!isPresignedCloud && !isPixeldrain && !isGoogleVideo) {
+        profiles.push({
+            name: 'same-origin-referer',
+            useBrowserAgent: true,
+            headers: withCustom({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+                'Accept': '*/*',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Referer': parsedUrl.origin + '/',
+                'Origin': parsedUrl.origin
+            })
+        });
+    }
+
+    return { profiles, isPresignedCloud, isPixeldrain, isGoogleVideo };
+}
+
+async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abortSignal = null) {
+    const { profiles, isPresignedCloud, isPixeldrain, isGoogleVideo } = buildDownloadHeaderProfiles(url, customHeaders);
+
+    if (isPresignedCloud) {
+        console.log('[DanieDownload] Pre-signed cloud URL detected — using minimal headers to avoid signature/400/403 errors.');
+    } else if (isPixeldrain) {
+        console.log('[DanieDownload] PixelDrain URL detected — omitting Referer/Origin/Sec-Fetch headers to avoid 403 hotlink_detected.');
+    }
+
+    let activeProfileIdx = 0;
+    let headers = profiles[0].headers;
+    let activeUseBrowserAgent = profiles[0].useBrowserAgent;
 
     // Quick Range 0-0 probe to learn exact expectedTotalBytes, Content-Disposition & Content-Type
-    // Uses responseType: 'stream' + immediate destroy() so servers ignoring Range never buffer GBs in RAM!
-    // (Also works on Cloudflare R2 presigned URLs where HEAD returns 403!)
+    // and select a working header profile BEFORE launching aria2c or wasting 6 retries.
     let expectedTotalBytes = 0;
     const probeHeaders = {};
-    try {
+    let probeRateLimited = false;
+    let probeRetryAfterMs = 0;
+    let lastProbeStatus = 0;
+    let lastProbeSnippet = '';
+
+    for (let pi = 0; pi < profiles.length; pi++) {
+        if (abortSignal && abortSignal.aborted) throw new Error('Aborted');
+        const prof = profiles[pi];
         const probeAc = new AbortController();
         const probeTimer = setTimeout(() => probeAc.abort(), 10000);
         try {
             const pRes = await axios.get(url, {
-                headers: { ...headers, 'Range': 'bytes=0-0' },
+                headers: { ...prof.headers, 'Range': 'bytes=0-0' },
                 responseType: 'stream',
-                httpsAgent: browserHttpsAgent,
+                ...(prof.useBrowserAgent ? { httpsAgent: browserHttpsAgent } : {}),
                 signal: probeAc.signal,
                 timeout: 10000,
                 maxRedirects: 10,
-                validateStatus: (s) => s >= 200 && s < 400
+                validateStatus: () => true
             });
-            if (pRes.headers) {
-                if (pRes.headers['content-disposition']) probeHeaders['content-disposition'] = pRes.headers['content-disposition'];
-                if (pRes.headers['content-type']) probeHeaders['content-type'] = pRes.headers['content-type'];
-                const cr = pRes.headers['content-range'];
-                if (pRes.status === 206 && cr) {
-                    const rm = String(cr).match(/\/(\d+)\s*$/);
-                    if (rm) expectedTotalBytes = parseInt(rm[1], 10) || 0;
-                } else if (pRes.status === 200 && pRes.headers['content-length']) {
-                    expectedTotalBytes = parseInt(pRes.headers['content-length'], 10) || 0;
+            const status = pRes.status;
+            if (status >= 200 && status < 400) {
+                if (pRes.headers) {
+                    if (pRes.headers['content-disposition']) probeHeaders['content-disposition'] = pRes.headers['content-disposition'];
+                    if (pRes.headers['content-type']) probeHeaders['content-type'] = pRes.headers['content-type'];
+                    const cr = pRes.headers['content-range'];
+                    if (status === 206 && cr) {
+                        const rm = String(cr).match(/\/(\d+)\s*$/);
+                        if (rm) expectedTotalBytes = parseInt(rm[1], 10) || 0;
+                    } else if (status === 200 && pRes.headers['content-length']) {
+                        expectedTotalBytes = parseInt(pRes.headers['content-length'], 10) || 0;
+                    }
                 }
+                try { if (pRes.data && typeof pRes.data.destroy === 'function') pRes.data.destroy(); } catch (_) {}
+                try { probeAc.abort(); } catch (_) {}
+                activeProfileIdx = pi;
+                headers = prof.headers;
+                activeUseBrowserAgent = prof.useBrowserAgent;
+                if (pi > 0) {
+                    console.log(`[DanieDownload] ✅ Header profile "${prof.name}" bypassed HTTP ${lastProbeStatus}!`);
+                }
+                if (expectedTotalBytes > 0) {
+                    console.log(`[DanieDownload] Probe verified expected size: ${(expectedTotalBytes / 1048576).toFixed(2)} MB`);
+                }
+                lastProbeStatus = status;
+                lastProbeSnippet = '';
+                break;
             }
+
+            // Read concise error message (e.g. R2 <Code>Unauthorized</Code>, PixelDrain hotlink_detected)
+            lastProbeStatus = status;
+            lastProbeSnippet = await readAxiosErrorSnippet(pRes.data);
             try { if (pRes.data && typeof pRes.data.destroy === 'function') pRes.data.destroy(); } catch (_) {}
-            try { probeAc.abort(); } catch (_) {}
-            if (expectedTotalBytes > 0) {
-                console.log(`[DanieDownload] Probe verified expected size: ${(expectedTotalBytes / 1048576).toFixed(2)} MB`);
+            console.warn(`[DanieDownload] Probe [${prof.name}] returned HTTP ${status}${lastProbeSnippet ? ` (${lastProbeSnippet})` : ''}`);
+
+            if (status === 404 || status === 410) {
+                throw new Error(`File not found on host (HTTP ${status}${lastProbeSnippet ? ` — ${lastProbeSnippet}` : ''}). The file may have been deleted or the link has expired.`);
             }
+            if (status === 429) {
+                probeRateLimited = true;
+                const ra = parseInt(pRes.headers?.['retry-after'] || '', 10);
+                probeRetryAfterMs = (!isNaN(ra) && ra > 0) ? Math.min(ra * 1000, 20000) : 5000;
+                break;
+            }
+            // Retry next header profile on 400 / 401 / 403
+            if (status === 400 || status === 401 || status === 403) {
+                continue;
+            }
+            // For other transient statuses (5xx, etc.), stop probing and let downloader retry
+            break;
+        } catch (probeErr) {
+            if (probeErr.message && probeErr.message.startsWith('File not found on host')) {
+                throw probeErr;
+            }
+            if (abortSignal && abortSignal.aborted) {
+                throw new Error('Aborted');
+            }
+            // Network/timeout on probe — stop cycling profiles and proceed to downloader
+            break;
         } finally {
             clearTimeout(probeTimer);
         }
-    } catch (probeErr) {
-        const status = probeErr.response?.status;
-        if (status === 404 || status === 410) {
-            throw new Error(`File not found on host (HTTP ${status}). The file may have been deleted or the link has expired.`);
+    }
+
+    // Fast-fail cleanly when ALL header profiles are explicitly rejected with 401/403
+    if (lastProbeStatus === 401 || lastProbeStatus === 403) {
+        const detail = lastProbeSnippet ? ` — ${lastProbeSnippet}` : '';
+        if (lastProbeStatus === 401) {
+            throw new Error(`HTTP 401 Unauthorized${detail}. The server rejected the link's signing credentials/authorization (link may be expired, revoked upstream, or restricted to another client/IP).`);
         }
+        throw new Error(`HTTP 403 Forbidden${detail}. The server refused access (hotlink/WAF block, bucket disabled, or expired token).`);
     }
 
     if (fs.existsSync(tempFilePath)) {
         try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
     }
 
-    // Try 16-connection parallel aria2c downloader first on GitHub Actions / Linux for maximum datacenter speed
-    try {
-        const ariaSuccess = await downloadWithAria2c(url, tempFilePath, headers, abortSignal, expectedTotalBytes);
-        if (ariaSuccess) {
-            return probeHeaders;
+    // Skip aria2c if host already returned HTTP 429 (parallel connections worsen rate limiting)
+    if (!probeRateLimited) {
+        try {
+            const ariaSuccess = await downloadWithAria2c(url, tempFilePath, headers, abortSignal, expectedTotalBytes);
+            if (ariaSuccess) {
+                return probeHeaders;
+            }
+        } catch (ariaErr) {
+            if (ariaErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                throw new Error('Aborted');
+            }
+            console.warn('[DanieDownload] aria2c error, falling back to axios:', ariaErr.message);
         }
-    } catch (ariaErr) {
-        if (ariaErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
-            throw new Error('Aborted');
-        }
-        console.warn('[DanieDownload] aria2c error, falling back to axios:', ariaErr.message);
+    } else {
+        console.warn(`[DanieDownload] Host rate-limited (HTTP 429) — skipping parallel aria2c and waiting ${Math.round(probeRetryAfterMs / 1000)}s before single-stream axios retry...`);
+        await sleepAbortable(probeRetryAfterMs, abortSignal);
     }
 
     let downloadedBytes = 0;
     let attempts = 0;
-    const maxAttempts = 6;
+    const maxAttempts = (probeRateLimited || isGoogleVideo) ? 3 : 6;
     const STALL_TIMEOUT_MS = 35000; // Abort & resume if no bytes arrive for 35s
 
     if (fs.existsSync(tempFilePath)) {
@@ -1790,10 +1963,10 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
             if (downloadedBytes > 0) {
                 requestHeaders['Range'] = `bytes=${downloadedBytes}-`;
                 writer = fs.createWriteStream(tempFilePath, { flags: 'a', highWaterMark: 4 * 1024 * 1024 });
-                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Resuming download from ${(downloadedBytes / 1048576).toFixed(2)} MB`);
+                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts} [${profiles[activeProfileIdx].name}]: Resuming download from ${(downloadedBytes / 1048576).toFixed(2)} MB`);
             } else {
                 writer = fs.createWriteStream(tempFilePath, { highWaterMark: 4 * 1024 * 1024 });
-                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Starting download`);
+                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts} [${profiles[activeProfileIdx].name}]: Starting download`);
             }
 
             const response = await axios({
@@ -1801,7 +1974,7 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 url: url,
                 responseType: 'stream',
                 headers: requestHeaders,
-                httpsAgent: browserHttpsAgent,
+                ...(activeUseBrowserAgent ? { httpsAgent: browserHttpsAgent } : {}),
                 signal: reqAc.signal,
                 timeout: 30000 // 30s connection/header timeout; rolling watchdog handles active stream
             });
@@ -1982,19 +2155,47 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
 
             // Fast fail if HTTP 404 (Not Found) or 410 (Gone) - file deleted/missing on host
             const statusCode = err.response?.status;
+            const errSnippet = statusCode ? await readAxiosErrorSnippet(err) : '';
             if (statusCode === 404 || statusCode === 410) {
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
-                throw new Error(`File not found on host (HTTP ${statusCode}). The file may have been deleted, removed, or the link has expired.`);
+                throw new Error(`File not found on host (HTTP ${statusCode}${errSnippet ? ` — ${errSnippet}` : ''}). The file may have been deleted, removed, or the link has expired.`);
             }
 
-            console.error(`[DanieDownload] Attempt ${attempts} failed:`, err.message);
+            // Rotate header profiles on 400/401/403 instead of retrying identical doomed headers 6 times
+            if (statusCode === 400 || statusCode === 401 || statusCode === 403) {
+                console.error(`[DanieDownload] Attempt ${attempts} failed (HTTP ${statusCode}${errSnippet ? ` — ${errSnippet}` : ''}) [profile: ${profiles[activeProfileIdx].name}]`);
+                if (activeProfileIdx + 1 < profiles.length) {
+                    activeProfileIdx++;
+                    headers = profiles[activeProfileIdx].headers;
+                    activeUseBrowserAgent = profiles[activeProfileIdx].useBrowserAgent;
+                    console.log(`[DanieDownload] 🔄 Switching to header profile "${profiles[activeProfileIdx].name}"...`);
+                    continue;
+                }
+                const detail = errSnippet ? ` — ${errSnippet}` : '';
+                if (statusCode === 401) {
+                    throw new Error(`HTTP 401 Unauthorized${detail}. The server rejected the link's signing credentials/authorization (link may be expired, revoked upstream, or restricted to another client/IP).`);
+                }
+                if (statusCode === 403) {
+                    throw new Error(`HTTP 403 Forbidden${detail}. The server refused access (hotlink/WAF block, bucket disabled, or expired token).`);
+                }
+            } else {
+                console.error(`[DanieDownload] Attempt ${attempts} failed: ${err.message}${errSnippet ? ` (${errSnippet})` : ''}`);
+            }
 
             if (attempts >= maxAttempts) {
-                throw new Error(`Download failed after ${maxAttempts} attempts. Error: ${err.message}`);
+                if (statusCode === 429) {
+                    throw new Error(`HTTP 429 Too Many Requests${errSnippet ? ` — ${errSnippet}` : ''}. The host is rate-limiting this server's IP.`);
+                }
+                throw new Error(`Download failed after ${maxAttempts} attempts. Error: ${err.message}${errSnippet ? ` (${errSnippet})` : ''}`);
             }
 
-            // Progressive abortable backoff before retry
-            await sleepAbortable(Math.min(attempts * 3000, 12000), abortSignal);
+            // Respect Retry-After header on 429, otherwise progressive abortable backoff
+            let waitMs = Math.min(attempts * 3000, 12000);
+            if (statusCode === 429) {
+                const ra = parseInt(err.response?.headers?.['retry-after'] || '', 10);
+                waitMs = (!isNaN(ra) && ra > 0) ? Math.min(ra * 1000, 20000) : Math.min(attempts * 5000, 15000);
+            }
+            await sleepAbortable(waitMs, abortSignal);
         } finally {
             if (abortSignal) {
                 try { abortSignal.removeEventListener('abort', onOuterAbort); } catch (_) {}
@@ -2038,7 +2239,8 @@ function isLandingUrl(url) {
            lower.includes('filebee') || 
            lower.includes('nexdrive') ||
            lower.includes('vgmlink') ||
-           lower.includes('latent.click');
+           lower.includes('latent.click') ||
+           lower.includes('gofile.io/d/');
 }
 
 function getQuotedMessageId(mek) {
@@ -2727,11 +2929,11 @@ async function fetchLinkTitle(rawInput) {
         }
     } catch (_) {}
 
-    if (!isPresignedCloudUrl(targetUrl)) {
+    if (!isPresignedCloudUrl(targetUrl) && !/pixeldrain|googleusercontent\.com/i.test(targetUrl)) {
         try {
             const parsedHeadUrl = new URL(targetUrl);
             const headResponse = await axios.head(targetUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept': '*/*', 'Referer': parsedHeadUrl.origin + '/' },
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Accept': '*/*' },
                 httpsAgent: browserHttpsAgent,
                 timeout: 5000,
                 maxRedirects: 5,
@@ -4148,15 +4350,16 @@ cmd({
 function parseQueryToItems(q) {
     if (!q) return [];
     
-    // Find all HTTP/HTTPS URLs with their indices
-    const urlRegex = /https?:\/\/[^\s,]+/gi;
+    // Find all HTTP/HTTPS URLs with their indices without truncating commas inside query strings
+    const urlRegex = /https?:\/\/\S+/gi;
     const matches = [];
     let match;
     while ((match = urlRegex.exec(q)) !== null) {
+        const cleanedUrl = match[0].replace(/,+$/, '');
         matches.push({
-            url: match[0],
+            url: cleanedUrl,
             index: match.index,
-            length: match[0].length
+            length: cleanedUrl.length
         });
     }
 
@@ -4279,6 +4482,16 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                 console.log('[DanieDownload] Normalized Pixeldrain URL:', url);
             }
 
+            // 1a. Normalize Google Drive share URLs (/file/d/<ID>/view or ?id=<ID>) to direct download URL
+            if (/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?.*id=)/i.test(url)) {
+                const gId = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/i)?.[1] ||
+                            url.match(/[?&]id=([a-zA-Z0-9_-]+)/i)?.[1];
+                if (gId) {
+                    url = `https://drive.usercontent.google.com/download?id=${gId}&export=download&confirm=t`;
+                    console.log('[DanieDownload] Normalized Google Drive URL:', url);
+                }
+            }
+
             // 1b. Handle direct 10Gbps redirector URLs carrying a `link=` parameter (even if domain isn't in isLandingUrl)
             if (!isDirectMediaUrl(url) && /[?&]link=https?/i.test(url)) {
                 try {
@@ -4306,7 +4519,7 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                                 const toProbe = downloadCandidates.slice(0, 4);
                                 const rest = downloadCandidates.slice(4);
                                 const probed = await Promise.all(toProbe.map(async (c, idx) => ({
-                                    c, idx, p: await probeDownloadCandidate(c.href, 8000)
+                                    c, idx, p: await probeDownloadCandidate(c.href, 8000, c.headers || {})
                                 })));
                                 const alive = probed.filter(x => x.p.ok);
                                 const dead = probed.filter(x => !x.p.ok);
@@ -4383,16 +4596,19 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                 }
             }
 
-            // Skip HEAD request for presigned cloud storage URLs (R2/S3 reject HEAD with 403)
-            if (!targetFilename && tempFilename.startsWith('file_') && !isPresignedCloudUrl(url)) {
+            // Skip HEAD request for presigned cloud URLs, PixelDrain (avoid extra quota hits/hotlink), and Google Video (avoid 429)
+            if (!targetFilename && tempFilename.startsWith('file_') && !isPresignedCloudUrl(url) && !/googleusercontent\.com/i.test(url)) {
                 try {
-                    const parsedHeadUrl = new URL(url);
+                    const isPdHead = /pixeldrain/i.test(url);
+                    const headHeaders = {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+                        'Accept': '*/*'
+                    };
+                    if (isPdHead && process.env.PIXELDRAIN_API_KEY) {
+                        headHeaders['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
+                    }
                     const headResponse = await axios.head(url, {
-                        headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-                            'Accept': '*/*',
-                            'Referer': parsedHeadUrl.origin + '/'
-                        },
+                        headers: headHeaders,
                         httpsAgent: browserHttpsAgent,
                         timeout: 10000,
                         maxRedirects: 10,
@@ -4470,7 +4686,7 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                     if (downloadCandidates.length > 1) {
                         console.log(`[DanieDownload] 🔄 Download server ${ci + 1}/${downloadCandidates.length} [${cand.type || 'Direct'}]: ${cand.href.slice(0, 90)}...`);
                     }
-                    responseHeaders = await downloadFileWithResume(cand.href, tempFilePath, {}, abortSignal);
+                    responseHeaders = await downloadFileWithResume(cand.href, tempFilePath, cand.headers || {}, abortSignal);
                     url = cand.href;
                     // Update tempFilename if previous candidate lacked a name
                     if (!targetFilename && tempFilename.startsWith('file_')) {
@@ -4982,7 +5198,16 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
         console.error('Download command error:', error);
         if (!silentErrors) {
             try {
-                await reply(`❌ *Download failed.* ${error.message}\n\n👉 Please try *"All Episodes"* / Batch Zip or select another episode.`);
+                const errMsg = String(error.message || 'Unknown error');
+                let hint = '👉 Please try *"All Episodes"* / Batch Zip or select another episode.';
+                if (/401|Unauthorized/i.test(errMsg)) {
+                    hint = '👉 Generate a fresh link or try another server mirror (e.g. *10Gbps*, *FSL*, *PixelDrain*). This signed link\'s credentials were rejected by the host.';
+                } else if (/403|Forbidden|hotlink/i.test(errMsg)) {
+                    hint = '👉 The host blocked this request or disabled the bucket/token. Try another server mirror (e.g. *10Gbps*, *PixelDrain*, or another *FSL* link).';
+                } else if (/429|Too Many Requests/i.test(errMsg)) {
+                    hint = '👉 The host is rate-limiting requests from this runner IP. Wait a minute or try another server mirror.';
+                }
+                await reply(`❌ *Download failed.* ${errMsg}\n\n${hint}`);
             } catch (replyErr) {
                 console.error('[DanieDownload] Failed to send error reply (connection likely closed):', replyErr.message);
             }

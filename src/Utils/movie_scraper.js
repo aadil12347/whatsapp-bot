@@ -240,20 +240,69 @@ function extractDownloadButtonsFromHtml(html, baseUrl) {
     return results;
 }
 
-async function probeDownloadCandidate(url, timeoutMs = 8000) {
+async function readProbeErrorSnippet(stream, maxBytes = 1500) {
+    if (!stream || typeof stream.on !== 'function') return '';
+    return new Promise((resolve) => {
+        const chunks = [];
+        let total = 0;
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            try { stream.destroy(); } catch (_) {}
+            const raw = Buffer.concat(chunks).toString('utf8').trim();
+            if (!raw) return resolve('');
+            // Extract concise XML <Code>/<Message> or JSON value/message
+            const xmlCode = raw.match(/<Code>([^<]+)<\/Code>/i)?.[1];
+            const xmlMsg = raw.match(/<Message>([^<]+)<\/Message>/i)?.[1];
+            if (xmlCode || xmlMsg) {
+                return resolve([xmlCode, xmlMsg].filter(Boolean).join(': ').slice(0, 180));
+            }
+            try {
+                const parsed = JSON.parse(raw);
+                const msg = [parsed.value, parsed.message, parsed.error].filter(Boolean).join(': ');
+                if (msg) return resolve(String(msg).slice(0, 180));
+            } catch (_) {}
+            const title = raw.match(/<title>([^<]+)<\/title>/i)?.[1];
+            if (title) return resolve(title.trim().slice(0, 180));
+            return resolve(raw.replace(/\s+/g, ' ').slice(0, 180));
+        };
+        const t = setTimeout(finish, 2000);
+        stream.on('data', (chunk) => {
+            const need = maxBytes - total;
+            if (need <= 0) { clearTimeout(t); return finish(); }
+            chunks.push(chunk.length > need ? chunk.subarray(0, need) : chunk);
+            total += Math.min(chunk.length, need);
+            if (total >= maxBytes) { clearTimeout(t); finish(); }
+        });
+        stream.on('end', () => { clearTimeout(t); finish(); });
+        stream.on('error', () => { clearTimeout(t); finish(); });
+        stream.on('close', () => { clearTimeout(t); finish(); });
+    });
+}
+
+async function probeDownloadCandidate(url, timeoutMs = 8000, extraHeaders = {}) {
     const startMs = Date.now();
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     let stream = null;
     try {
         const parsed = new URL(url);
+        const hostLower = parsed.hostname.toLowerCase();
+        const isPixeldrain = hostLower.includes('pixeldrain');
         const headers = {
             'User-Agent': USER_AGENTS[0],
             'Accept': '*/*',
-            'Range': 'bytes=0-65535'
+            'Range': 'bytes=0-65535',
+            ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {})
         };
-        if (!isPresignedCloudUrl(url)) {
+        // Never send spoofed Referer to presigned cloud URLs (causes 400/403)
+        // or PixelDrain (triggers 403 hotlink_detected!)
+        if (!headers['Referer'] && !isPresignedCloudUrl(url) && !isPixeldrain) {
             headers['Referer'] = parsed.origin + '/';
+        }
+        if (isPixeldrain && process.env.PIXELDRAIN_API_KEY) {
+            headers['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
         }
         // Use responseType: 'stream' so servers that ignore Range (e.g. some 10Gbps mirrors)
         // never buffer a full 1-2 GB video into RAM!
@@ -269,8 +318,16 @@ async function probeDownloadCandidate(url, timeoutMs = 8000) {
         stream = res.data;
         const status = res.status;
         if (status !== 200 && status !== 206) {
+            const snippet = (status === 401 || status === 403 || status === 429 || status === 400)
+                ? await readProbeErrorSnippet(stream)
+                : '';
             try { stream.destroy(); } catch (_) {}
-            return { ok: false, status, reason: `HTTP ${status}`, url };
+            return {
+                ok: false,
+                status,
+                reason: snippet ? `HTTP ${status} (${snippet})` : `HTTP ${status}`,
+                url
+            };
         }
         const ct = String(res.headers['content-type'] || '').toLowerCase();
         // Read up to 64 KB then immediately destroy stream
@@ -1056,7 +1113,7 @@ async function extractAllDirectCandidates(url, preferredServer = null, parentUrl
     if (url.includes('gofile.io')) {
         const gofileLinks = await extractGofileDirectLink(url);
         if (gofileLinks && gofileLinks.length > 0) {
-            return gofileLinks.map(l => ({ type: 'Gofile', key: 'gofile', text: l.text, href: l.href }));
+            return gofileLinks.map(l => ({ type: 'Gofile', key: 'gofile', text: l.text, href: l.href, headers: l.headers || {} }));
         }
     }
 
@@ -1173,6 +1230,7 @@ async function extractAllDirectCandidates(url, preferredServer = null, parentUrl
         }
         if (candidateUrl.includes('.fans')) continue;
 
+        let candidateHeaders = btn.headers || {};
         if (btn.key === '10gbps') {
             try {
                 let redirectUrl = await resolveFinalUrl(candidateUrl);
@@ -1190,6 +1248,7 @@ async function extractAllDirectCandidates(url, preferredServer = null, parentUrl
                 const gfLinks = await extractGofileDirectLink(candidateUrl);
                 if (gfLinks && gfLinks.length > 0 && gfLinks[0].href) {
                     candidateUrl = gfLinks[0].href;
+                    candidateHeaders = gfLinks[0].headers || {};
                 } else {
                     continue; // Skip unresolvable Gofile folder pages
                 }
@@ -1200,7 +1259,7 @@ async function extractAllDirectCandidates(url, preferredServer = null, parentUrl
 
         if (!seenFinal.has(candidateUrl)) {
             seenFinal.add(candidateUrl);
-            expanded.push({ ...btn, href: candidateUrl });
+            expanded.push({ ...btn, href: candidateUrl, headers: candidateHeaders });
         }
     }
 
@@ -1622,7 +1681,8 @@ async function extractGofileDirectLink(url) {
                 if (directUrl) {
                     links.push({
                         text: item.name || 'Gofile Direct Link',
-                        href: directUrl
+                        href: directUrl,
+                        headers: token ? { 'Cookie': `accountToken=${token}`, 'Referer': 'https://gofile.io/' } : {}
                     });
                 }
             });
